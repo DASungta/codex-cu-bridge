@@ -63,8 +63,12 @@ if [ "$INSTALL_SKILLS" = true ]; then
     "${HOME}/.agents/skills"; do
     if [ -d "$(dirname "$dir")" ]; then
       mkdir -p "$dir"
-      ln -sfn "$SKILL_SRC" "${dir}/codex-cu-bridge"
-      echo "Linked skill: ${dir}/codex-cu-bridge -> ${SKILL_SRC}"
+      dst="${dir}/codex-cu-bridge"
+      if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+        rm -rf "$dst"
+      fi
+      ln -sfn "$SKILL_SRC" "$dst"
+      echo "Linked skill: ${dst} -> ${SKILL_SRC}"
     fi
   done
 fi
