@@ -1,0 +1,49 @@
+{
+  "name": "codex-cu-bridge",
+  "version": "0.4.0",
+  "description": "Lightweight zero-dependency CLI & MCP bridge to OpenAI Codex's native macOS Sky Computer Use engine (cua_repl) via codex app-server — zero Codex LLM tokens, local App allowlist, and macOS menu bar cleanup.",
+  "type": "module",
+  "license": "MIT",
+  "author": "DASungta",
+  "homepage": "https://github.com/DASungta/codex-cu-bridge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DASungta/codex-cu-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/DASungta/codex-cu-bridge/issues"
+  },
+  "keywords": [
+    "codex",
+    "computer-use",
+    "cua",
+    "mcp",
+    "macos",
+    "ai-agent",
+    "claude-code",
+    "cursor",
+    "antigravity",
+    "t3-code"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "codex-cu-bridge": "./src/bridge.mjs"
+  },
+  "files": [
+    "src/bridge.mjs",
+    "native/sky-menu-inspector.swift",
+    "skills/codex-cu-bridge/SKILL.md",
+    "install.sh",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check src/bridge.mjs"
+  }
+}
