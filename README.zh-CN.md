@@ -158,6 +158,19 @@ macOS 上官方的 `SkyComputerUseClient turn-ended` 底层通过发送 **Apple 
 
 ---
 
+## 单元测试与最小评测集（`macOS-CU-Mini6`）
+
+```bash
+npm run check                  # 语法检查（bridge + 评测脚本）
+npm test                       # 单元测试（白名单 / touchedApps 一致性校验）
+npm run eval                   # 运行端到端 macOS-CU-Mini6 回归评测（自动建沙盒、校验并清理）
+node eval/mini6.mjs prompts    # 输出各任务提示词，用于横向评测不同模型（如 Neon XHigh / Claude / Codex）
+```
+
+完整任务矩阵与用法见 [`eval/README.md`](./eval/README.md)（任务筛选自 `macOSWorld`、`MacAgentBench` 与 `OS-Harm`）。
+
+---
+
 ## 已知限制
 
 - **仅支持 macOS 原生应用界面**（`cua.getApp(...)`）：Codex 内置浏览器插件（`cua.getTab`）需要真实的 Codex 大模型 turn 验证，通过 `mcpServer/tool/call` 无法调用；网页自动化建议直接使用 Playwright / Chrome DevTools MCP 等 DOM 原生工具。

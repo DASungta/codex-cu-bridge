@@ -7,7 +7,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const HOME = os.homedir();
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, ".codex");
 const DEFAULT_SKY_CLIENT_BIN = path.join(
@@ -331,6 +331,47 @@ function isSelfInitializingCode(code) {
   return /\bcua\.(?:getApp|listApps|getState|listBrowsers|listTabs|getBrowser|getTab|createBrowserTab)\s*\(/u.test(
     String(code || ""),
   );
+}
+
+export function isNotApprovedContent(content) {
+  return (content ?? []).some(
+    (item) =>
+      item?.type === "text" &&
+      typeof item.text === "string" &&
+      /Computer Use was not approved|\[APPROVAL_REQUIRED\]/iu.test(item.text),
+  );
+}
+
+export function shouldRecordTouchedSurfaceApp({
+  surfaceAppId,
+  elicitations = [],
+  rawIsError = false,
+  content = [],
+  alreadyTouched = false,
+}) {
+  const id = typeof surfaceAppId === "string" ? surfaceAppId.trim() : "";
+  if (!id) return false;
+  const lower = id.toLowerCase();
+  const matchesEvent = (e) =>
+    (typeof e?.appId === "string" && e.appId.trim().toLowerCase() === lower) ||
+    (typeof e?.appName === "string" && e.appName.trim().toLowerCase() === lower);
+
+  const matching = elicitations.filter(matchesEvent);
+  if (matching.length > 0) {
+    const latest = matching[matching.length - 1];
+    return latest.decision === "accept";
+  }
+
+  const anyBlocked = elicitations.some((e) => e?.decision !== "accept");
+  if (anyBlocked && !alreadyTouched) {
+    return false;
+  }
+
+  if (rawIsError && !alreadyTouched && isNotApprovedContent(content)) {
+    return false;
+  }
+
+  return true;
 }
 
 function saveScreenshot(base64Data, mimeType) {
@@ -704,12 +745,33 @@ class CodexAppServerSession {
       }
 
       const toolSurface = raw?._meta?.["codex/toolSurface"] ?? null;
-      const surfaceAppId = toolSurface?.app?.appId;
-      if (typeof surfaceAppId === "string" && surfaceAppId.trim()) {
-        const existing = this.touchedApps.get(surfaceAppId);
+      const rawSurfaceAppId = toolSurface?.app?.appId;
+      const surfaceAppId = typeof rawSurfaceAppId === "string" ? rawSurfaceAppId.trim() : "";
+      const existingTouched = surfaceAppId ? this.touchedApps.get(surfaceAppId) : null;
+      if (
+        shouldRecordTouchedSurfaceApp({
+          surfaceAppId,
+          elicitations,
+          rawIsError: Boolean(raw?.isError),
+          content,
+          alreadyTouched: Boolean(existingTouched),
+        })
+      ) {
+        const acceptedMatch = [...elicitations]
+          .reverse()
+          .find(
+            (e) =>
+              e.decision === "accept" &&
+              ((e.appId && e.appId.trim().toLowerCase() === surfaceAppId.toLowerCase()) ||
+                (e.appName && e.appName.trim().toLowerCase() === surfaceAppId.toLowerCase())),
+          );
         this.touchedApps.set(surfaceAppId, {
           appId: surfaceAppId,
-          appName: existing?.appName || surfaceAppId,
+          appName:
+            existingTouched?.appName ||
+            acceptedMatch?.appName ||
+            toolSurface?.app?.displayName ||
+            surfaceAppId,
           lastTouchedAt: new Date().toISOString(),
         });
       }
@@ -2014,7 +2076,18 @@ async function runCli(argv) {
   process.exit(1);
 }
 
-runCli(process.argv.slice(2)).catch((err) => {
-  console.error(err?.message || String(err));
-  process.exit(1);
-});
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === SELF_PATH;
+  } catch {
+    return path.resolve(process.argv[1]) === SELF_PATH;
+  }
+}
+
+if (isDirectExecution()) {
+  runCli(process.argv.slice(2)).catch((err) => {
+    console.error(err?.message || String(err));
+    process.exit(1);
+  });
+}

@@ -163,6 +163,19 @@ On macOS, Codex's official `SkyComputerUseClient turn-ended` helper bootstraps i
 
 ---
 
+## Evaluation & Tests
+
+```bash
+npm run check                  # Syntax check (bridge + eval runner)
+npm test                       # Unit tests (allowlist / touchedApps invariants)
+npm run eval                   # Run the live macOS-CU-Mini6 end-to-end suite
+node eval/mini6.mjs prompts    # Print prompts for benchmarking other LLM agents
+```
+
+See [`eval/README.md`](./eval/README.md) for the `macOS-CU-Mini6` task matrix (`macOSWorld`, `MacAgentBench`, `OS-Harm`).
+
+---
+
 ## Known Limitations
 
 - **Native macOS apps only**: `cua.getApp(...)` works fully. Codex's turn-scoped browser plugin (`cua.getTab` / `@oai/browser-desktop`) requires an active Codex LLM turn and returns `Cannot verify browser access without the current turn` under `mcpServer/tool/call`. Use a DOM-native browser tool (Playwright / Chrome DevTools MCP) for web pages.
