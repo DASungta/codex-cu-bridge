@@ -57,9 +57,9 @@ node eval/mini6.mjs cleanup
 ## Latest Results (`v0.5.1` · 60Hz Display, T3 Code + Standalone `Antigravity.app`, macOS `zh-Hans`)
 
 `v0.5.1` added:
-1. **`SKILL.md` batching & `cuaExt.waitFor` / `wait` reliability rules** (no blind `setTimeout`, single-batch readback, no `waitFor` inside XPC `NSSavePanel`, TextEdit `click + paste` avoiding macOS 26 `_NSDocumentSerializationSemaphore` deadlocks).
+1. **`SKILL.md` batching, `cuaExt.waitFor` / `wait` & `zh-Hans` AX localization guards**: no blind `setTimeout`, single-batch readback, no `waitFor` inside XPC `NSSavePanel`, TextEdit `click + paste` avoiding macOS 26 `_NSDocumentSerializationSemaphore` deadlocks, CJK-safe regex boundary guidance (no `\b` next to CJK characters), `文件 -> 新建` dropdown-root matching (`ID: newDocument:` / `新建` fallback + `ID: action-button-1` overwrite sheets), and Preview sidebar `集合 -> 图像` thumbnail scoping.
 2. **Host-aware synchronous MCP `js` transport** (`save_images_only: true` by default, `120000 ms` `timeout_ms` forwarded into `node_repl`, and cold `get_app_state` deduplication) — cutting **Antigravity `10s` shell backgrounding cutoffs from `6` to `0`**.
-3. **Cumulative `>32KB` / `>800`-line text spill** (`applyCumulativeTextSpill`) across multi-item `js` responses.
+3. **Cumulative `>32KB` / `>800`-line text spill** (`applyCumulativeTextSpill`) across multi-item `js` responses, verified by **14 / 14 PASS** unit & integration tests (`npm test`).
 
 | Metric | Automated (`v0.5.1`) | T3 `Neon Medium` (`v0.5.1`) | T3 `Neon XHigh` (`v0.5.1`) | `Antigravity.app` `Neon Medium` (`v0.5.1`) | `Antigravity.app` `Neon XHigh` (`v0.5.1`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |

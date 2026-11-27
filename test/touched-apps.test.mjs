@@ -11,12 +11,18 @@ import {
   applyCumulativeTextSpill,
   buildSanitizedEnv,
   createCuaExtHelpers,
+  evaluateEndTurnCleanup,
+  expandTargetTokens,
   getRuntimeHints,
   isNotApprovedContent,
+  matchesReleaseTarget,
+  parseStopUsingLabel,
   resolveMcpJsParams,
+  resolvePersistentTmpDir,
   shouldRecordTouchedSurfaceApp,
   spillLargeTextIfNeeded,
   toToml,
+  waitForDaemonReady,
 } from "../src/bridge.mjs";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -269,6 +275,57 @@ test("buildSanitizedEnv strips API keys and harness secrets while preserving saf
   assert.equal(sanitized.CLAUDE_CODE_SESSION_ID, undefined);
   assert.equal(sanitized.GITHUB_TOKEN, undefined);
   assert.equal(sanitized.SECRET_FOO, undefined);
+
+  // Default TMPDIR ignores deleted/ephemeral host TMPDIR and resolves to an existing writable dir
+  const defaultSanitized = buildSanitizedEnv({
+    env: {
+      PATH: "/usr/bin:/bin",
+      TMPDIR: "/tmp/codex-cu-nonexistent-ephemeral-run-dir",
+    },
+    home: "/Users/tester",
+    codexHome: "/Users/tester/.codex-isolated",
+  });
+  assert.notEqual(defaultSanitized.TMPDIR, "/tmp/codex-cu-nonexistent-ephemeral-run-dir");
+  assert.ok(fs.statSync(defaultSanitized.TMPDIR).isDirectory());
+});
+
+test("resolvePersistentTmpDir creates persistent fallback dir and ignores stale host TMPDIR", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "cu-tmpdir-"));
+  const fallbackDir = path.join(base, "persistent-tmp");
+  try {
+    const resolved = resolvePersistentTmpDir({
+      fallbackDir,
+      env: { TMPDIR: path.join(base, "deleted-run-dir") },
+    });
+    assert.equal(resolved, fallbackDir);
+    assert.ok(fs.statSync(fallbackDir).isDirectory());
+    assert.equal(fs.statSync(fallbackDir).mode & 0o777, 0o700);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("waitForDaemonReady retries only readiness ping and fails cleanly on timeout", async () => {
+  let attempts = 0;
+  await waitForDaemonReady(
+    async () => {
+      attempts += 1;
+      if (attempts < 3) throw new Error("ENOENT");
+    },
+    { timeoutMs: 1000, intervalMs: 10 },
+  );
+  assert.equal(attempts, 3);
+
+  await assert.rejects(
+    () =>
+      waitForDaemonReady(
+        async () => {
+          throw new Error("ECONNREFUSED");
+        },
+        { timeoutMs: 60, intervalMs: 15 },
+      ),
+    /Failed to start codex-cu-bridge daemon: ECONNREFUSED/,
+  );
 });
 
 test("toToml serializes nested objects, arrays, booleans, quotes, newlines, and DEL escapes", () => {
@@ -552,4 +609,112 @@ test("CLI doctor --json, hook stop, and install.sh --hooks work in an isolated H
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test("parseStopUsingLabel and matchesReleaseTarget handle EN/ZH labels without generic bundle collisions", () => {
+  assert.equal(parseStopUsingLabel("Stop Using Windows App"), "Windows App");
+  assert.equal(parseStopUsingLabel("Stop Using 计算器"), "计算器");
+  assert.equal(parseStopUsingLabel("停止使用 访达"), "访达");
+  assert.equal(parseStopUsingLabel("停止使用Windows App"), "Windows App");
+  assert.equal(parseStopUsingLabel("No Active Sessions"), null);
+
+  const rdpTokens = expandTargetTokens("com.microsoft.rdc.macos");
+  assert.ok(rdpTokens.includes("windows app"));
+  assert.ok(!rdpTokens.includes("macos"));
+
+  assert.equal(matchesReleaseTarget("Windows App", ["com.microsoft.rdc.macos"]), true);
+  assert.equal(matchesReleaseTarget("计算器", ["com.apple.calculator"]), true);
+  assert.equal(matchesReleaseTarget("访达", ["Finder"]), true);
+  assert.equal(matchesReleaseTarget("Safari", ["com.microsoft.rdc.macos"]), false);
+  assert.equal(matchesReleaseTarget("a", ["calculator"]), false);
+});
+
+test("evaluateEndTurnCleanup reports verified pinkDotCleared state without false positives", () => {
+  // 1. Successful silent AX menu release
+  const axOk = evaluateEndTurnCleanup({
+    platform: "darwin",
+    hadActiveTurn: true,
+    cuaReplEnded: true,
+    touchedApps: [{ appId: "com.apple.calculator", appName: "Calculator" }],
+    axRelease: {
+      ok: true,
+      alreadyClean: false,
+      released: ["计算器"],
+      remaining: [],
+      softwareCursorOnScreen: 0,
+    },
+  });
+  assert.equal(axOk.ended, true);
+  assert.equal(axOk.pinkDotCleared, true);
+  assert.equal(axOk.method, "ax_menu_press");
+  assert.deepEqual(axOk.released, ["计算器"]);
+  assert.equal(axOk.softwareCursorOnScreen, 0);
+
+  // 2. Host lacks Accessibility -> MUST NOT falsely claim pinkDotCleared or ended
+  const axBlocked = evaluateEndTurnCleanup({
+    platform: "darwin",
+    hadActiveTurn: true,
+    cuaReplEnded: true,
+    touchedApps: [{ appId: "com.microsoft.rdc.macos", appName: "Windows App" }],
+    axRelease: {
+      ok: false,
+      reason: "ax_not_trusted",
+      released: [],
+      remaining: [],
+      softwareCursorOnScreen: 1,
+    },
+  });
+  assert.equal(axBlocked.ended, false);
+  assert.equal(axBlocked.pinkDotCleared, false);
+  assert.equal(axBlocked.reason, "ax_not_trusted");
+  assert.equal(axBlocked.softwareCursorOnScreen, 1);
+  assert.match(axBlocked.hint, /Accessibility/);
+
+  // 3. Unrelated native ChatGPT session still active while our target was cleared
+  const partialKeepOther = evaluateEndTurnCleanup({
+    platform: "darwin",
+    hadActiveTurn: true,
+    cuaReplEnded: true,
+    touchedApps: [{ appId: "com.apple.calculator", appName: "Calculator" }],
+    axRelease: {
+      ok: true,
+      alreadyClean: false,
+      released: ["计算器"],
+      remaining: ["Safari"],
+      softwareCursorOnScreen: 1,
+    },
+  });
+  assert.equal(partialKeepOther.ended, true);
+  assert.equal(partialKeepOther.pinkDotCleared, true);
+  assert.deepEqual(partialKeepOther.remainingActiveApps, ["Safari"]);
+
+  // 4. Session touched no apps (e.g. only listApps or allowlist probes)
+  const noTouched = evaluateEndTurnCleanup({
+    platform: "darwin",
+    hadActiveTurn: true,
+    cuaReplEnded: true,
+    touchedApps: [],
+    menuState: { activeApps: [], softwareCursorOnScreen: 0 },
+  });
+  assert.equal(noTouched.ended, true);
+  assert.equal(noTouched.pinkDotCleared, true);
+  assert.equal(noTouched.method, "noop");
+
+  // 5. Lingering app cleaned up even after turnActive was already cleared by idle timer
+  const lingeringAfterIdle = evaluateEndTurnCleanup({
+    platform: "darwin",
+    hadActiveTurn: false,
+    cuaReplEnded: false,
+    touchedApps: [{ appId: "com.microsoft.rdc.macos", appName: "Windows App" }],
+    axRelease: {
+      ok: true,
+      alreadyClean: false,
+      released: ["Windows App"],
+      remaining: [],
+      softwareCursorOnScreen: 0,
+    },
+  });
+  assert.equal(lingeringAfterIdle.ended, true);
+  assert.equal(lingeringAfterIdle.pinkDotCleared, true);
+  assert.equal(lingeringAfterIdle.method, "ax_menu_press");
 });

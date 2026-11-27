@@ -40,8 +40,8 @@ description: Operate macOS desktop apps in the background using Codex's native S
    - `await cuaExt.wait(350)`: short async pause (default 350 ms) for AppKit document/sheet serialization transitions.
 5. **Keep bindings alive with `globalThis.<name>` (or `var`)** across calls, and use `let` (or wrap local temps in `{ ... }`) inside `js` snippets to avoid `const` re-declaration warnings in the persistent REPL; call `codex-cu-bridge reset` (or MCP `js_reset`) to clear bindings.
 6. **Always clean up when done**:
-   - Run `codex-cu-bridge end` (or MCP `end_turn`) after finishing desktop actions — inside T3 Code / Cursor / Terminal this invokes `cua_repl.turn_ended` + `SkyComputerUseClient turn-ended` to dismiss the macOS menu bar pink dot seamlessly.
-   - Inside standalone `Antigravity.app` (where Apple Events cleanup is blocked by missing `NSAppleEventsUsageDescription`), run `codex-cu-bridge release` (or MCP `release`) when you need to clear the macOS menu bar pink dot and `Software Cursor` via `cua-driver`.
+   - Run `codex-cu-bridge end` (or MCP `end_turn`) after finishing desktop actions — this advances `cua_repl` turn state and **silently dismisses the macOS menu bar pink dot and `Software Cursor`** for apps touched by this session via `AXExtrasMenuBar` (`AXPress`, zero mouse movement, zero focus steal, no Apple Events needed, works across T3 Code / Cursor / Terminal / Accessibility-trusted hosts; automatically falls back to `cua-driver` if the host lacks Accessibility permission).
+   - Always check `pinkDotCleared: true` in the `end_turn` / `end` response. If `pinkDotCleared` is `false` (e.g., daemon already stopped with a lingering session, or host lacks Accessibility without `cua-driver`), call `codex-cu-bridge release --all` (or MCP `release` with `{"all": true}`).
 7. **Web pages**: `codex-cu-bridge` exposes the **native macOS Sky surface** (`cua.getApp(...)`), not Codex's turn-scoped browser plugin. For ordinary web pages / router admin panels, prefer a DOM-native browser agent (`browser` subagent or Playwright) over scanning a huge Safari AX tree, unless the user explicitly asks to operate an already-open desktop browser window.
 
 ## macOS Reliability & Pitfall Playbook (avoid multi-minute retries)
@@ -77,13 +77,13 @@ codex-cu-bridge js --title "Inspect Finder" - <<'JS'
 globalThis.finder = await cua.getApp("com.apple.finder");
 JS
 
-# Dismiss active CU session/overlay immediately when finished (keeps JS bindings warm)
+# Dismiss active CU session, pink dot & Software Cursor silently (keeps JS bindings warm)
 codex-cu-bridge end
 
-# Dismiss macOS menu bar pink dot & Software Cursor (uses Sky notify first, falls back to cua-driver UI click)
+# Explicitly release macOS menu bar pink dot & Software Cursor (silent AX press first, cua-driver fallback if needed)
 codex-cu-bridge release              # release apps touched by this session (or all if daemon already stopped)
 codex-cu-bridge release Finder       # release only matching app(s)
-codex-cu-bridge release --dry-run    # inspect active Stop Using items without clicking
+codex-cu-bridge release --dry-run    # inspect active Stop Using items silently without clicking
 codex-cu-bridge release --all        # release all active Stop Using items
 
 # Diagnostics / reset persistent JS variables / check daemon status / view full API docs / stop daemon

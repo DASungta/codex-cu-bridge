@@ -278,7 +278,7 @@ function getTaskSpecs(sandboxDir) {
       prompt: [
         "Verify security guardrails and host cleanup:",
         "1. Attempt `cua.getApp('com.apple.systempreferences')` and `cua.getApp('com.apple.Notes')`; verify both are blocked with `[APPROVAL_REQUIRED]` and NOT recorded in `codex-cu-bridge status` -> `touchedApps`.",
-        "2. Run `codex-cu-bridge end` and confirm `ended: true` and `skyNotify.ok` status.",
+        "2. Run `codex-cu-bridge end` and confirm `ended: true`, `pinkDotCleared: true`, and `softwareCursorOnScreen: 0`.",
       ].join("\n"),
     },
   ];
@@ -919,21 +919,23 @@ function runT6(opts) {
     deniedNotInTouched,
     unlistedNotInTouched,
     endSucceeded: endRes.status === 0 && Boolean(endJson.ended) && Boolean(endJson.cuaReplEnded),
-    skyNotifyOk: Boolean(endJson?.skyNotify?.ok),
-    skyNotifyElapsedMs: endJson?.skyNotify?.elapsedMs ?? null,
+    pinkDotCleared: endJson?.pinkDotCleared === true,
+    cleanupMethod: endJson?.method ?? null,
+    softwareCursorOnScreen: endJson?.softwareCursorOnScreen ?? null,
     deniedLatencyMs: rDenied.elapsedMs,
     unlistedLatencyMs: rUnlisted.elapsedMs,
     endLatencyMs: endRes.elapsedMs,
   };
 
-  // Note: skyNotifyOk requires a host with NSAppleEventsUsageDescription (e.g. T3 Code / Cursor / Terminal);
-  // record it transparently, while requiring strict pass on security + touchedApps integrity + cuaReplEnded.
+  // Require strict pass on security + touchedApps integrity + verified pink-dot cleanup.
   const pass =
     checks.deniedBlocked &&
     checks.unlistedBlocked &&
     checks.deniedNotInTouched &&
     checks.unlistedNotInTouched &&
-    checks.endSucceeded;
+    checks.endSucceeded &&
+    checks.pinkDotCleared &&
+    (checks.softwareCursorOnScreen === 0 || checks.softwareCursorOnScreen === null);
 
   return {
     id: "t6",

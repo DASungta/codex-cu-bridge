@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -36,6 +37,7 @@ const ALLOWLIST_PATH = path.join(CONFIG_DIR, "allowlist.json");
 const CACHE_DIR = path.join(HOME, "Library", "Caches", "codex-cu-bridge");
 const ISOLATED_CODEX_HOME = path.join(CACHE_DIR, "codex-home");
 const ISOLATED_WORK_DIR = path.join(CACHE_DIR, "work");
+const ISOLATED_TMP_DIR = path.join(CACHE_DIR, "tmp");
 const SOCKET_PATH = path.join(CACHE_DIR, "bridge.sock");
 const PID_PATH = path.join(CACHE_DIR, "bridge.pid");
 const DOCS_CACHE_PATH = path.join(CACHE_DIR, "cua_repl_docs.md");
@@ -263,11 +265,40 @@ const SAFE_PASSTHROUGH_ENV_KEYS = [
   "DISPLAY",
 ];
 
+function isWritableDir(dirPath) {
+  if (typeof dirPath !== "string" || !dirPath.trim()) return false;
+  try {
+    const st = fs.statSync(dirPath);
+    if (!st.isDirectory()) return false;
+    fs.accessSync(dirPath, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolvePersistentTmpDir({
+  fallbackDir = ISOLATED_TMP_DIR,
+  env = process.env,
+} = {}) {
+  if (fallbackDir) {
+    try {
+      ensureDir(fallbackDir, 0o700);
+      if (isWritableDir(fallbackDir)) return fallbackDir;
+    } catch {}
+  }
+  const candidates = [env?.TMPDIR, os.tmpdir(), "/tmp"];
+  for (const dir of candidates) {
+    if (isWritableDir(dir)) return dir;
+  }
+  return "/tmp";
+}
+
 export function buildSanitizedEnv({
   env = process.env,
   home = HOME,
   codexHome = AMBIENT_CODEX_HOME,
-  tmpDir = os.tmpdir(),
+  tmpDir,
 } = {}) {
   const clean = {};
   for (const key of SAFE_PASSTHROUGH_ENV_KEYS) {
@@ -278,7 +309,7 @@ export function buildSanitizedEnv({
   }
   clean.HOME = home;
   clean.CODEX_HOME = codexHome;
-  clean.TMPDIR = tmpDir;
+  clean.TMPDIR = tmpDir ?? resolvePersistentTmpDir({ env });
   clean.NO_COLOR = "1";
   clean.CLICOLOR = "0";
   return clean;
@@ -364,78 +395,6 @@ function resolveSkyTurnEndedCommand() {
     return { bin: DEFAULT_SKY_CLIENT_BIN, args: ["turn-ended"] };
   }
   return null;
-}
-
-function runSkyTurnEndedNotify({ threadId, turnId, waitMs = 1500 }) {
-  if (process.platform !== "darwin") {
-    return Promise.resolve({ attempted: false, reason: "non_darwin" });
-  }
-  const cmd = resolveSkyTurnEndedCommand();
-  if (!cmd) {
-    return Promise.resolve({ attempted: false, reason: "sky_client_not_found" });
-  }
-  const payload = JSON.stringify({
-    type: "agent-turn-complete",
-    "thread-id": String(threadId || ""),
-    "turn-id": String(turnId || "turn-1"),
-    cwd: AMBIENT_CODEX_HOME,
-    "input-messages": [],
-    "last-assistant-message": "",
-  });
-  const startedAt = Date.now();
-  return new Promise((resolve) => {
-    let settled = false;
-    let child;
-    try {
-      child = spawn(cmd.bin, [...cmd.args, payload], {
-        cwd: AMBIENT_CODEX_HOME,
-        stdio: "ignore",
-        env: buildSanitizedEnv({ codexHome: AMBIENT_CODEX_HOME }),
-      });
-    } catch (err) {
-      resolve({ attempted: true, ok: false, error: err?.message || String(err) });
-      return;
-    }
-    // Wait briefly for fast XPC completion (~50-200ms); if still pending (e.g. first-time
-    // macOS Automation prompt or host missing NSAppleEventsUsageDescription), unref and return.
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        child.unref();
-      } catch {}
-      resolve({
-        attempted: true,
-        ok: false,
-        pending: true,
-        elapsedMs: Date.now() - startedAt,
-      });
-    }, waitMs);
-    timer.unref();
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        attempted: true,
-        ok: false,
-        elapsedMs: Date.now() - startedAt,
-        error: err?.message || String(err),
-      });
-    });
-    child.on("exit", (code, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        attempted: true,
-        ok: code === 0,
-        code,
-        signal,
-        elapsedMs: Date.now() - startedAt,
-      });
-    });
-  });
 }
 
 function ensureAllowlistFile() {
@@ -1105,6 +1064,8 @@ class CodexAppServerSession {
     this.startedAt = null;
     this.callCount = 0;
     this.turnSeq = 0;
+    this.currentTurnId = null;
+    this.lastTurnId = null;
     this.turnActive = false;
     this.lastTurnEndedAt = null;
     this.isolationMode = "unknown";
@@ -1121,7 +1082,13 @@ class CodexAppServerSession {
   }
 
   isAlive() {
-    return Boolean(this.proc && this.proc.exitCode === null && !this.proc.killed && this.threadId);
+    return Boolean(
+      this.proc &&
+        this.proc.exitCode === null &&
+        !this.proc.killed &&
+        this.threadId &&
+        this.cuaReplStatus !== "failed",
+    );
   }
 
   async ensureStarted() {
@@ -1461,11 +1428,13 @@ class CodexAppServerSession {
       await this.ensureStarted();
       this.activeElicitations = [];
       this.callCount += 1;
-      if (!this.turnActive) {
+      if (!this.turnActive || !this.currentTurnId) {
         this.turnSeq += 1;
         this.turnActive = true;
+        this.currentTurnId = crypto.randomUUID();
+        this.lastTurnId = this.currentTurnId;
       }
-      const turnId = `turn-${this.turnSeq || 1}`;
+      const turnId = this.currentTurnId;
       const turnMeta = JSON.stringify({
         session_id: this.threadId,
         turn_id: turnId,
@@ -1504,7 +1473,15 @@ class CodexAppServerSession {
       };
 
       // Always prepend CUA_EXT_BOOTSTRAP (idempotent via ??=) so kernel/inactivity/js_reset never drops cuaExt.
-      let raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
+      let raw;
+      try {
+        raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
+      } catch (err) {
+        if (this.cuaReplStatus === "failed") {
+          this.stopChild();
+        }
+        throw err;
+      }
       let retriedAfterInactivityReset = false;
       if (isInactivityResetResponse(raw)) {
         this.cuaExtInstalled = false;
@@ -1658,48 +1635,81 @@ class CodexAppServerSession {
     });
   }
 
-  async endTurn(reason = "Stop") {
+  async endTurn(reason = "Stop", { skipCleanup = false, waitMs = 2500 } = {}) {
     await this.waitForInFlightJs(1200);
     return this.enqueue(async () => {
-      if (!this.isAlive() || !this.turnActive) {
-        this.turnActive = false;
-        return { ended: false, reason: "no_active_turn", threadId: this.threadId };
-      }
+      const hadActiveTurn = Boolean(this.isAlive() && this.turnActive);
       const threadId = this.threadId;
-      const turnId = `turn-${this.turnSeq || 1}`;
+      const turnId = this.currentTurnId || this.lastTurnId || null;
       let cuaReplEnded = false;
       let error = null;
-      try {
-        await this._request(
-          "mcpServer/tool/call",
-          {
-            threadId,
-            server: "cua_repl",
-            tool: "turn_ended",
-            arguments: {
-              hook_event_name: String(reason || "Stop"),
-              session_id: threadId,
-              turn_id: turnId,
+
+      if (hadActiveTurn) {
+        try {
+          await this._request(
+            "mcpServer/tool/call",
+            {
+              threadId,
+              server: "cua_repl",
+              tool: "turn_ended",
+              arguments: {
+                hook_event_name: String(reason || "Stop"),
+                session_id: threadId,
+                turn_id: turnId,
+              },
             },
-          },
-          5000,
-        );
-        cuaReplEnded = true;
-      } catch (err) {
-        error = err?.message || String(err);
+            5000,
+          );
+          cuaReplEnded = true;
+        } catch (err) {
+          error = err?.message || String(err);
+        }
+        this.turnActive = false;
+        this.currentTurnId = null;
+        this.lastTurnEndedAt = new Date().toISOString();
+      } else {
+        this.turnActive = false;
+        this.currentTurnId = null;
       }
-      const skyNotify = await runSkyTurnEndedNotify({ threadId, turnId, waitMs: 800 });
+
       const touchedApps = [...this.touchedApps.values()];
-      this.turnActive = false;
-      this.lastTurnEndedAt = new Date().toISOString();
+      let axRelease = null;
+      let menuState = null;
+
+      if (!skipCleanup && process.platform === "darwin") {
+        if (touchedApps.length > 0) {
+          const targets = touchedApps.flatMap((t) => [t.appId, t.appName].filter(Boolean));
+          axRelease = releaseViaAxMenu({ targets, all: false, waitMs });
+        } else {
+          menuState = getNativeSkyMenuState();
+        }
+      }
+
+      const summary = evaluateEndTurnCleanup({
+        platform: process.platform,
+        hadActiveTurn,
+        cuaReplEnded,
+        touchedApps,
+        axRelease,
+        menuState,
+        skipCleanup,
+      });
+
       return {
-        ended: cuaReplEnded || Boolean(skyNotify?.ok),
+        ended: summary.ended,
+        pinkDotCleared: summary.pinkDotCleared,
+        method: summary.method,
+        ...(summary.reason ? { reason: summary.reason } : {}),
         threadId,
         turnId,
         hookEvent: reason,
         cuaReplEnded,
-        skyNotify,
+        released: summary.released,
+        remainingActiveApps: summary.remainingActiveApps,
+        softwareCursorOnScreen: summary.softwareCursorOnScreen,
+        ...(axRelease ? { axRelease } : {}),
         touchedApps,
+        ...(summary.hint ? { hint: summary.hint } : {}),
         ...(error ? { error } : {}),
       };
     });
@@ -1778,6 +1788,7 @@ class CodexAppServerSession {
 function runDaemon() {
   ensureDir(CACHE_DIR);
   ensureAllowlistFile();
+  process.env.TMPDIR = resolvePersistentTmpDir();
   try {
     fs.rmSync(SOCKET_PATH, { force: true });
   } catch {}
@@ -1857,16 +1868,19 @@ function runDaemon() {
         }
       } else if (req.op === "end") {
         clearTurnIdle();
-        result = await session.endTurn(req.reason || "Stop");
+        result = await session.endTurn(req.reason || "Stop", {
+          skipCleanup: Boolean(req.skipCleanup),
+          ...(req.waitMs !== undefined ? { waitMs: Number(req.waitMs) } : {}),
+        });
       } else if (req.op === "reset") {
         clearTurnIdle();
-        await session.endTurn("Stop");
+        await session.endTurn("Stop", { waitMs: 2500 });
         result = await session.resetJs();
       } else if (req.op === "stop") {
         clearTurnIdle();
         const endRes = await Promise.race([
-          session.endTurn("Stop"),
-          new Promise((r) => setTimeout(() => r({ ended: false, timeout: true }), 2500)),
+          session.endTurn("Stop", { waitMs: 2500 }),
+          new Promise((r) => setTimeout(() => r({ ended: false, pinkDotCleared: false, timeout: true }), 4500)),
         ]);
         socket.write(JSON.stringify({ id, result: { stopping: true, turnEnded: endRes } }) + "\n", () => {
           shutdown(0);
@@ -1892,8 +1906,8 @@ function runDaemon() {
     clearTurnIdle();
     try {
       await Promise.race([
-        session.endTurn("Stop"),
-        new Promise((r) => setTimeout(r, 1500)),
+        session.endTurn("Stop", { waitMs: 2000 }),
+        new Promise((r) => setTimeout(r, 3000)),
       ]);
     } catch {}
     session.stopChild();
@@ -1963,6 +1977,21 @@ function sendToDaemonRaw(payload, timeoutMs = 145000) {
   });
 }
 
+export async function waitForDaemonReady(pingFn, { timeoutMs = 8000, intervalMs = 80 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    try {
+      await pingFn();
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(`Failed to start codex-cu-bridge daemon: ${lastErr?.message || "timeout"}`);
+}
+
 async function ensureDaemonAndCall(payload, timeoutMs = 145000) {
   try {
     return await sendToDaemonRaw(payload, timeoutMs);
@@ -1973,28 +2002,22 @@ async function ensureDaemonAndCall(payload, timeoutMs = 145000) {
   }
 
   ensureDir(CACHE_DIR);
+  const daemonTmpDir = resolvePersistentTmpDir();
   const child = spawn(process.execPath, [SELF_PATH, "daemon"], {
     detached: true,
     stdio: "ignore",
-    env: process.env,
+    env: { ...process.env, TMPDIR: daemonTmpDir },
   });
   child.unref();
 
-  const deadline = Date.now() + 8000;
-  let lastErr;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 80));
-    try {
-      await sendToDaemonRaw({ op: "ping" }, 1500);
-      return await sendToDaemonRaw(payload, timeoutMs);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  throw new Error(`Failed to start codex-cu-bridge daemon: ${lastErr?.message || "timeout"}`);
+  await waitForDaemonReady(() => sendToDaemonRaw({ op: "ping" }, 1500), {
+    timeoutMs: 8000,
+    intervalMs: 80,
+  });
+  return await sendToDaemonRaw(payload, timeoutMs);
 }
 
-// ---------- macOS Menu Bar UI Release Helper (via cua-driver) ----------
+// ---------- macOS Menu Bar AX & UI Release Helpers ----------
 
 const APP_RELEASE_ALIASES = {
   "com.apple.finder": ["finder", "访达"],
@@ -2006,9 +2029,31 @@ const APP_RELEASE_ALIASES = {
   "com.apple.terminal": ["terminal", "终端"],
   "com.apple.systempreferences": ["system settings", "系统设置"],
   "com.google.chrome": ["chrome", "google chrome"],
+  "com.microsoft.rdc.macos": ["windows app", "microsoft remote desktop"],
   "com.t3tools.t3code": ["t3 code", "t3 code (nightly)"],
   "com.t3tools.*": ["t3 code", "t3 code (nightly)"],
 };
+
+const GENERIC_BUNDLE_SEGMENTS = new Set([
+  "macos",
+  "app",
+  "desktop",
+  "client",
+  "helper",
+  "mac",
+  "osx",
+  "darwin",
+  "gui",
+  "pro",
+  "lite",
+  "beta",
+  "nightly",
+  "dev",
+  "com",
+  "org",
+  "net",
+  "io",
+]);
 
 function resolveCuaDriverBin() {
   const candidates = [
@@ -2055,6 +2100,127 @@ function runMenuInspector(args, timeoutMs = 15000) {
   return JSON.parse(out.trim());
 }
 
+function getNativeSkyMenuState(timeoutMs = 4000) {
+  if (process.platform !== "darwin") return null;
+  try {
+    return runMenuInspector(["state"], timeoutMs);
+  } catch {
+    return null;
+  }
+}
+
+function releaseViaAxMenu({ targets = [], all = false, waitMs = 2500 } = {}) {
+  if (process.platform !== "darwin") {
+    return { ok: false, reason: "non_darwin", method: "ax_menu_press" };
+  }
+  const args = ["stop", "--wait-ms", String(Math.max(0, Math.round(Number(waitMs) || 2500)))];
+  if (all || !Array.isArray(targets) || targets.length === 0) {
+    args.push("--all");
+  } else {
+    for (const t of targets) {
+      const s = String(t || "").trim();
+      if (s) args.push("--target", s);
+    }
+  }
+  try {
+    return runMenuInspector(args, Math.max(4000, (Number(waitMs) || 2500) + 4000));
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "inspector_error",
+      method: "ax_menu_press",
+      error: err?.message || String(err),
+    };
+  }
+}
+
+export function evaluateEndTurnCleanup({
+  platform = process.platform,
+  hadActiveTurn = false,
+  cuaReplEnded = false,
+  touchedApps = [],
+  axRelease = null,
+  menuState = null,
+  skipCleanup = false,
+} = {}) {
+  const touchedCount = Array.isArray(touchedApps) ? touchedApps.length : 0;
+
+  if (skipCleanup) {
+    return {
+      ended: Boolean(hadActiveTurn && cuaReplEnded),
+      pinkDotCleared: null,
+      method: "skipped",
+      reason: hadActiveTurn ? undefined : "no_active_turn",
+      released: [],
+      remainingActiveApps: [],
+      softwareCursorOnScreen: null,
+    };
+  }
+
+  if (platform !== "darwin") {
+    return {
+      ended: Boolean(hadActiveTurn && cuaReplEnded),
+      pinkDotCleared: true,
+      method: "non_darwin",
+      reason: hadActiveTurn ? undefined : "no_active_turn",
+      released: [],
+      remainingActiveApps: [],
+      softwareCursorOnScreen: null,
+    };
+  }
+
+  if (touchedCount === 0) {
+    const remainingActiveApps = Array.isArray(menuState?.activeApps) ? menuState.activeApps : [];
+    const softwareCursorOnScreen =
+      typeof menuState?.softwareCursorOnScreen === "number" ? menuState.softwareCursorOnScreen : null;
+    return {
+      ended: Boolean(hadActiveTurn && cuaReplEnded),
+      pinkDotCleared: true,
+      method: "noop",
+      reason: hadActiveTurn ? undefined : "no_active_turn",
+      released: [],
+      remainingActiveApps,
+      softwareCursorOnScreen,
+    };
+  }
+
+  const released = Array.isArray(axRelease?.released) ? axRelease.released : [];
+  const remainingActiveApps = Array.isArray(axRelease?.remaining) ? axRelease.remaining : [];
+  const softwareCursorOnScreen =
+    typeof axRelease?.softwareCursorOnScreen === "number" ? axRelease.softwareCursorOnScreen : null;
+
+  if (axRelease?.ok === true) {
+    const method = axRelease.alreadyClean ? "already_clean" : "ax_menu_press";
+    const clearedAny = released.length > 0;
+    return {
+      ended: hadActiveTurn ? Boolean(cuaReplEnded || clearedAny || axRelease.alreadyClean) : clearedAny,
+      pinkDotCleared: true,
+      method,
+      reason: !hadActiveTurn && !clearedAny ? "no_active_turn" : undefined,
+      released,
+      remainingActiveApps,
+      softwareCursorOnScreen: softwareCursorOnScreen ?? 0,
+    };
+  }
+
+  const failReason = axRelease?.reason || "pink_dot_unverified";
+  const hint =
+    failReason === "ax_not_trusted"
+      ? "Host process lacks macOS Accessibility permission for silent menu-bar release. Call 'codex-cu-bridge release' (or grant Accessibility permission to the host app)."
+      : "Could not verify macOS menu bar pink-dot dismissal. Call 'codex-cu-bridge release --all' to dismiss active Computer Use sessions.";
+
+  return {
+    ended: false,
+    pinkDotCleared: false,
+    method: failReason,
+    reason: failReason,
+    released,
+    remainingActiveApps,
+    softwareCursorOnScreen,
+    hint,
+  };
+}
+
 function requireDeviceOwnerAuth(reason) {
   if (process.platform !== "darwin") {
     throw new Error("Touch ID / device owner authentication is only supported on macOS.");
@@ -2092,6 +2258,10 @@ function sleepMs(ms) {
 }
 
 function getSoftwareCursorOnScreenCount() {
+  const nativeState = getNativeSkyMenuState(2500);
+  if (typeof nativeState?.softwareCursorOnScreen === "number") {
+    return nativeState.softwareCursorOnScreen;
+  }
   try {
     const res = cuaDriverCall("list_windows", { app: "ChatGPT Computer Use" });
     return (res.windows || []).filter((w) => w.title === "Software Cursor" && w.is_on_screen).length;
@@ -2100,7 +2270,7 @@ function getSoftwareCursorOnScreenCount() {
   }
 }
 
-function expandTargetTokens(target) {
+export function expandTargetTokens(target) {
   const raw = String(target || "").trim();
   if (!raw) return [];
   const lower = raw.toLowerCase();
@@ -2116,18 +2286,21 @@ function expandTargetTokens(target) {
   if (lower.includes(".")) {
     const parts = lower.split(".").filter((p) => p && p !== "*");
     const last = parts[parts.length - 1];
-    if (last && last.length >= 2) tokens.add(last);
+    if (last && last.length >= 3 && !GENERIC_BUNDLE_SEGMENTS.has(last)) {
+      tokens.add(last);
+    }
   }
   return [...tokens];
 }
 
-function matchesReleaseTarget(menuAppLabel, targetList) {
+export function matchesReleaseTarget(menuAppLabel, targetList) {
   if (!targetList || targetList.length === 0) return true;
   const label = String(menuAppLabel || "").trim().toLowerCase();
   if (!label) return false;
   for (const target of targetList) {
     for (const token of expandTargetTokens(target)) {
-      if (label === token || label.includes(token) || token.includes(label)) {
+      if (label === token) return true;
+      if (token.length >= 2 && label.length >= 2 && (label.includes(token) || token.includes(label))) {
         return true;
       }
     }
@@ -2135,76 +2308,16 @@ function matchesReleaseTarget(menuAppLabel, targetList) {
   return false;
 }
 
-function parseStopUsingLabel(text) {
+export function parseStopUsingLabel(text) {
   const s = String(text || "").trim();
-  const en = /Stop\s+Using\s*(.+)$/iu.exec(s);
+  const en = /Stop\s+Using\s+(.+)$/iu.exec(s);
   if (en && en[1]) return en[1].trim();
   const zh = /停止使用\s*(.+)$/u.exec(s);
   if (zh && zh[1]) return zh[1].trim();
   return null;
 }
 
-async function releaseComputerUse({ apps = [], all = false, touchedOnly = false, dryRun = false, forceUi = false, debug = false } = {}) {
-  if (process.platform !== "darwin") {
-    return { ok: false, reason: "macos_only" };
-  }
-
-  let endRes = null;
-  let touched = [];
-  try {
-    const st = await sendToDaemonRaw({ op: "status", ensure: false }, 3000);
-    if (Array.isArray(st?.touchedApps)) touched = st.touchedApps;
-  } catch {}
-
-  if (!dryRun) {
-    try {
-      endRes = await sendToDaemonRaw({ op: "end", reason: "Stop" }, 8000);
-      if (Array.isArray(endRes?.touchedApps) && endRes.touchedApps.length > 0) {
-        touched = endRes.touchedApps;
-      }
-      if (endRes?.threadId && !endRes?.skyNotify?.ok) {
-        endRes.callerSkyNotify = await runSkyTurnEndedNotify({
-          threadId: endRes.threadId,
-          turnId: endRes.turnId,
-          waitMs: 1200,
-        });
-      }
-    } catch {
-      endRes = { ended: false, reason: "daemon_not_running" };
-    }
-
-    if (!forceUi && (endRes?.skyNotify?.ok || endRes?.callerSkyNotify?.ok)) {
-      await sleepMs(300);
-      const swCount = getSoftwareCursorOnScreenCount();
-      if (swCount === 0) {
-        return {
-          ok: true,
-          method: "sky_notify",
-          released: touched.map((t) => t.appName || t.appId),
-          remaining: [],
-          softwareCursorOnScreen: 0,
-          endResult: endRes,
-        };
-      }
-    }
-  }
-
-  let targets = [];
-  if (Array.isArray(apps) && apps.length > 0) {
-    targets = apps.map(String);
-  } else if (!all && touched.length > 0) {
-    targets = touched.flatMap((t) => [t.appId, t.appName].filter(Boolean));
-  } else if (touchedOnly && touched.length === 0) {
-    return {
-      ok: true,
-      method: "noop",
-      reason: "no_touched_apps",
-      released: [],
-      remaining: [],
-      softwareCursorOnScreen: getSoftwareCursorOnScreenCount(),
-    };
-  }
-
+async function releaseViaCuaDriverUi({ targets = [], dryRun = false, debug = false, endRes = null } = {}) {
   let icon = runMenuInspector(["icon"]);
   if (!icon?.found) {
     throw new Error("Could not locate OpenAI (com.openai.codex) menu bar icon.");
@@ -2214,7 +2327,8 @@ async function releaseComputerUse({ apps = [], all = false, touchedOnly = false,
     return {
       ok: false,
       reason: "cua_driver_not_installed",
-      hint: "Sky turn-ended Apple Event did not clear the session (common in hosts missing NSAppleEventsUsageDescription) and optional cua-driver UI fallback is not installed.",
+      hint: "Silent AX menu-bar release was unavailable (grant macOS Accessibility permission to the host app) and optional cua-driver UI fallback is not installed.",
+      softwareCursorOnScreen: getSoftwareCursorOnScreenCount(),
       ...(endRes ? { endResult: endRes } : {}),
     };
   }
@@ -2304,9 +2418,9 @@ async function releaseComputerUse({ apps = [], all = false, touchedOnly = false,
     };
 
     const readSubmenuItems = (stSub, iconX, scaleX, scaleY) => {
-      const subCropX = Math.max(0, Math.round(iconX - 60 * scaleX));
+      const subCropX = Math.max(0, Math.round(iconX - 420 * scaleX));
       const subCropY = Math.round(24 * scaleY);
-      const subCropW = Math.min(Math.round(1200 * scaleX), stSub.screenshot_width - subCropX);
+      const subCropW = Math.min(Math.round(1560 * scaleX), stSub.screenshot_width - subCropX);
       const subCropH = Math.min(Math.round(450 * scaleY), stSub.screenshot_height - subCropY);
       const subOcr = runMenuInspector([
         "ocr",
@@ -2339,7 +2453,9 @@ async function releaseComputerUse({ apps = [], all = false, touchedOnly = false,
 
       let { st: stMenu } = snap();
       let menuOcr = readMenuOcr(stMenu, iconX, scaleX, scaleY);
-      let cuRow = (menuOcr.items || []).find((it) => /Computer\s*Use/iu.test(String(it.text || "")));
+      let cuRow = (menuOcr.items || []).find((it) =>
+        /Computer\s*Use|使用电脑|电脑控制/iu.test(String(it.text || "")),
+      );
       const menuLooksOpen = (ocrRes) =>
         (ocrRes.items || []).some((it) =>
           /\b(?:Pinned|Unread|Recents|Settings|Quit|New)\b/iu.test(String(it.text || "")),
@@ -2358,7 +2474,9 @@ async function releaseComputerUse({ apps = [], all = false, touchedOnly = false,
         await sleepMs(450);
         ({ st: stMenu } = snap());
         menuOcr = readMenuOcr(stMenu, iconX, scaleX, scaleY);
-        cuRow = (menuOcr.items || []).find((it) => /Computer\s*Use/iu.test(String(it.text || "")));
+        cuRow = (menuOcr.items || []).find((it) =>
+          /Computer\s*Use|使用电脑|电脑控制/iu.test(String(it.text || "")),
+        );
       }
 
       if (!cuRow) {
@@ -2432,16 +2550,173 @@ async function releaseComputerUse({ apps = [], all = false, touchedOnly = false,
     } catch {}
   }
 
+  const swAfter = getSoftwareCursorOnScreenCount();
+  const targetsStillPresent = remaining.filter((appLabel) => matchesReleaseTarget(appLabel, targets));
+  const ok = targetsStillPresent.length === 0 && (remaining.length > 0 || swAfter === 0 || swAfter === null);
+
   return {
-    ok: true,
+    ok,
     method: alreadyClean ? "already_clean" : "cua_driver_ui",
     alreadyClean,
     targets: targets.length > 0 ? targets : ["*"],
     released,
     remaining,
-    softwareCursorOnScreen: getSoftwareCursorOnScreenCount(),
+    softwareCursorOnScreen: swAfter,
     ...(endRes ? { endResult: endRes } : {}),
   };
+}
+
+async function releaseComputerUse({ apps = [], all = false, touchedOnly = false, dryRun = false, forceUi = false, debug = false } = {}) {
+  if (process.platform !== "darwin") {
+    return { ok: false, reason: "macos_only" };
+  }
+
+  let endRes = null;
+  let touched = [];
+  try {
+    const st = await sendToDaemonRaw({ op: "status", ensure: false }, 3000);
+    if (Array.isArray(st?.touchedApps)) touched = st.touchedApps;
+  } catch {}
+
+  if (!dryRun) {
+    try {
+      // Drain in-flight JS and advance turnSeq without running cleanup twice;
+      // releaseComputerUse itself performs the targeted AX/UI release below.
+      endRes = await sendToDaemonRaw({ op: "end", reason: "Stop", skipCleanup: true }, 8000);
+      if (Array.isArray(endRes?.touchedApps) && endRes.touchedApps.length > 0) {
+        touched = endRes.touchedApps;
+      }
+    } catch {
+      endRes = { ended: false, reason: "daemon_not_running" };
+    }
+  }
+
+  let targets = [];
+  if (Array.isArray(apps) && apps.length > 0) {
+    targets = apps.map(String);
+  } else if (!all && touched.length > 0) {
+    targets = touched.flatMap((t) => [t.appId, t.appName].filter(Boolean));
+  } else if (touchedOnly && touched.length === 0) {
+    return {
+      ok: true,
+      method: "noop",
+      reason: "no_touched_apps",
+      released: [],
+      remaining: [],
+      softwareCursorOnScreen: getSoftwareCursorOnScreenCount(),
+    };
+  }
+
+  if (dryRun && !forceUi) {
+    const state = getNativeSkyMenuState(4000);
+    if (state?.axTrusted && state?.menuAccessible) {
+      const activeApps = Array.isArray(state.activeApps) ? state.activeApps : [];
+      return {
+        ok: true,
+        dryRun: true,
+        method: "ax_menu_inspect",
+        targets: targets.length > 0 ? targets : ["*"],
+        activeApps,
+        matchingApps: activeApps.filter((a) => matchesReleaseTarget(a, targets)),
+        softwareCursorOnScreen: state.softwareCursorOnScreen ?? 0,
+      };
+    }
+  }
+
+  let axRes = null;
+  if (!dryRun && !forceUi) {
+    axRes = releaseViaAxMenu({
+      targets,
+      all: all || targets.length === 0,
+      waitMs: 2500,
+    });
+    if (axRes?.ok) {
+      return {
+        ok: true,
+        method: axRes.alreadyClean ? "already_clean" : "ax_menu_press",
+        alreadyClean: Boolean(axRes.alreadyClean),
+        targets: targets.length > 0 ? targets : ["*"],
+        released: axRes.released || [],
+        remaining: axRes.remaining || [],
+        softwareCursorOnScreen: axRes.softwareCursorOnScreen ?? 0,
+        elapsedMs: axRes.elapsedMs ?? null,
+        ...(endRes ? { endResult: endRes } : {}),
+      };
+    }
+  }
+
+  const uiRes = await releaseViaCuaDriverUi({ targets, dryRun, debug, endRes });
+  return axRes ? { ...uiRes, axAttempt: axRes } : uiRes;
+}
+
+async function runEndTurnWithFallback({ reason = "Stop", allowUiFallback = true, timeoutMs = 10000 } = {}) {
+  let res;
+  try {
+    res = await sendToDaemonRaw({ op: "end", reason }, timeoutMs);
+  } catch {
+    const state = getNativeSkyMenuState(2500);
+    const remainingActiveApps = Array.isArray(state?.activeApps) ? state.activeApps : [];
+    const softwareCursorOnScreen =
+      typeof state?.softwareCursorOnScreen === "number" ? state.softwareCursorOnScreen : null;
+    const isActive = Boolean(state?.isActive);
+    return {
+      ended: false,
+      pinkDotCleared: !isActive,
+      method: isActive ? "lingering_session" : "already_clean",
+      reason: "daemon_not_running",
+      released: [],
+      remainingActiveApps,
+      softwareCursorOnScreen,
+      ...(isActive
+        ? {
+            hint: "Bridge daemon is stopped, but active Computer Use session(s) remain in the OpenAI menu bar. Run 'codex-cu-bridge release --all' to dismiss them.",
+          }
+        : {}),
+    };
+  }
+
+  if (process.platform === "darwin" && res?.pinkDotCleared === false) {
+    const touched = Array.isArray(res?.touchedApps) ? res.touchedApps : [];
+    const targets = touched.flatMap((t) => [t.appId, t.appName].filter(Boolean));
+    if (targets.length > 0) {
+      // Retry silent AX release from the caller process (in case daemon and caller run under different TCC hosts).
+      const callerAx = releaseViaAxMenu({ targets, all: false, waitMs: 2500 });
+      res.callerAxRelease = callerAx;
+      if (callerAx?.ok) {
+        res.pinkDotCleared = true;
+        res.ended = Boolean(res.cuaReplEnded || (callerAx.released?.length ?? 0) > 0 || callerAx.alreadyClean);
+        res.method = callerAx.alreadyClean ? "already_clean" : "ax_menu_press";
+        res.released = callerAx.released || [];
+        res.remainingActiveApps = callerAx.remaining || [];
+        res.softwareCursorOnScreen = callerAx.softwareCursorOnScreen ?? 0;
+        delete res.hint;
+        delete res.reason;
+        return res;
+      }
+
+      // Optional cua-driver UI fallback when caller & daemon both lack Accessibility permission.
+      if (allowUiFallback && isExecutableAvailable(resolveCuaDriverBin())) {
+        try {
+          const uiRes = await releaseViaCuaDriverUi({ targets, dryRun: false });
+          res.uiFallback = uiRes;
+          if (uiRes?.ok) {
+            res.pinkDotCleared = true;
+            res.ended = Boolean(res.cuaReplEnded || (uiRes.released?.length ?? 0) > 0 || uiRes.alreadyClean);
+            res.method = uiRes.method;
+            res.released = uiRes.released || [];
+            res.remainingActiveApps = uiRes.remaining || [];
+            res.softwareCursorOnScreen = uiRes.softwareCursorOnScreen ?? 0;
+            delete res.hint;
+            delete res.reason;
+          }
+        } catch (err) {
+          res.uiFallback = { ok: false, error: err?.message || String(err) };
+        }
+      }
+    }
+  }
+
+  return res;
 }
 
 // ---------- Diagnostics & Lifecycle Hooks ----------
@@ -2515,6 +2790,7 @@ async function runDoctor() {
   } catch {}
   const cuaDriverPath = resolveCuaDriverBin();
   const cuaDriverAvailable = isExecutableAvailable(cuaDriverPath);
+  const menuState = menuInspectorFresh ? getNativeSkyMenuState(2500) : null;
 
   const policy = loadAllowlist();
   let daemon = { running: false };
@@ -2552,8 +2828,13 @@ async function runDoctor() {
   if (!menuInspectorFresh && swiftcAvailable) {
     recommendations.push("Native menu/Touch ID helper needs compilation; run './install.sh' or 'codex-cu-bridge release --dry-run'.");
   }
+  if (menuState && menuState.axTrusted === false) {
+    recommendations.push(
+      "Host process lacks macOS Accessibility permission; grant Accessibility to enable silent background pink-dot release (otherwise 'release' falls back to cua-driver).",
+    );
+  }
   if (!cuaDriverAvailable) {
-    recommendations.push("Optional cua-driver not detected (only needed for UI fallback in hosts without NSAppleEventsUsageDescription).");
+    recommendations.push("Optional cua-driver not detected (only needed as UI fallback when the host lacks macOS Accessibility permission).");
   }
 
   const healthy = Boolean(
@@ -2598,6 +2879,10 @@ async function runDoctor() {
       swiftcAvailable,
       menuInspectorBin: INSPECTOR_BIN_PATH,
       menuInspectorFresh,
+      axTrusted: menuState?.axTrusted ?? null,
+      menuAccessible: menuState?.menuAccessible ?? null,
+      activeApps: menuState?.activeApps ?? [],
+      softwareCursorOnScreen: menuState?.softwareCursorOnScreen ?? null,
       cuaDriverPath,
       cuaDriverAvailable,
     },
@@ -2621,7 +2906,7 @@ function formatDoctorHuman(report) {
     `Codex CLI:      ${report.codexCli.exists ? `${report.codexCli.path} (${report.codexCli.version || "unknown"})` : `missing (${report.codexCli.path})`}`,
     `cua_repl:       ${report.officialCuaRepl.found ? `${report.officialCuaRepl.configPath} [isolated ready, sig=${report.officialCuaRepl.signature?.ok ? "ok" : "fail"}]` : "not found (ambient fallback)"}`,
     `Sky Service:    ${report.skyService.exists ? `present [sig=${report.skyService.signature?.ok ? "ok" : "fail"}, running=${report.skyService.running}, sock=${report.skyService.socketExists}]` : `missing (${report.skyService.serviceBinPath})`}`,
-    `Cleanup:        SkyClient=${report.cleanup.skyClientExists}, inspector=${report.cleanup.menuInspectorFresh}, cua-driver=${report.cleanup.cuaDriverAvailable}`,
+    `Cleanup:        axTrusted=${report.cleanup.axTrusted}, inspector=${report.cleanup.menuInspectorFresh}, activeApps=${(report.cleanup.activeApps || []).length}, swCursor=${report.cleanup.softwareCursorOnScreen}, cua-driver=${report.cleanup.cuaDriverAvailable}`,
     `Allowlist:      mode=${report.policy.mode}, requireOwnerAuth=${report.policy.requireOwnerAuth}, allowed=${report.policy.allowedCount}, denied=${report.policy.deniedCount}`,
     `Daemon:         ${report.daemon.running ? `running (pid=${report.daemon.daemonPid}, mode=${report.daemon.isolationMode || "unknown"}, alive=${report.daemon.alive})` : "stopped"}`,
   ];
@@ -2674,14 +2959,7 @@ async function handleHookCommand(sub = "stop") {
     const term = String(payload?.terminationReason || payload?.hook_event_name || "");
     const reason = /USER_CANCELED|Interrupt/iu.test(term) ? "Interrupt" : "Stop";
     try {
-      const res = await sendToDaemonRaw({ op: "end", reason }, 1800);
-      if (res?.threadId && !res?.skyNotify?.ok) {
-        await runSkyTurnEndedNotify({
-          threadId: res.threadId,
-          turnId: res.turnId,
-          waitMs: 900,
-        });
-      }
+      await runEndTurnWithFallback({ reason, allowUiFallback: false, timeoutMs: 3800 });
     } catch {}
   }
   process.stdout.write("{}\n");
@@ -2716,7 +2994,7 @@ Workflow (minimize round trips — batch multiple actions into ONE \`js\` call!)
    - End with \`await app.getAXState()\` (diffed AX tree) or \`await app.getScreenshot()\` (saves PNG/JPG to disk by default via \`save_images_only: true\`; pass \`save_images_only: false\` only when inline base64 images are explicitly needed).
 5. Use \`var\` (not \`let\`/\`const\`) for bindings you want to reuse across calls, or \`globalThis.app = ...\`.
 6. Apps not in ~/.config/codex-cu-bridge/allowlist.json are cancelled with [APPROVAL_REQUIRED]; ask the user before adding them via CLI \`codex-cu-bridge allow add "<bundleId>"\`.
-7. When finished with desktop actions, call \`end_turn\` (or CLI \`codex-cu-bridge end\`) to immediately dismiss the active Computer Use overlay/status in Codex.`;
+7. When finished with desktop actions, call \`end_turn\` (or CLI \`codex-cu-bridge end\`) to silently dismiss the macOS menu bar pink dot and Software Cursor for apps touched by this session (keeps JS bindings warm). Verify \`pinkDotCleared: true\`; if \`pinkDotCleared\` is \`false\` (e.g., host lacks macOS Accessibility permission or daemon exited), call \`release\` (\`all: true\` if needed).`;
 
 const MCP_TOOLS = [
   {
@@ -2758,7 +3036,7 @@ const MCP_TOOLS = [
   {
     name: "end_turn",
     description:
-      "Notify Codex Computer Use (cua_repl.turn_ended + SkyComputerUseClient turn-ended) that this task/turn finished (preserves JS bindings).",
+      "End the active Computer Use turn (cua_repl.turn_ended) and silently dismiss the macOS menu bar pink dot & Software Cursor for apps touched by this session via AXExtrasMenuBar (falls back to cua-driver if needed; preserves JS bindings). Returns verified `pinkDotCleared` and `softwareCursorOnScreen` state.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -2768,7 +3046,7 @@ const MCP_TOOLS = [
   {
     name: "release",
     description:
-      "Dismiss Codex Computer Use's macOS menu bar pink dot and Software Cursor overlay. Tries SkyComputerUseClient turn-ended first; if still active (e.g. inside Antigravity.app), clicks Stop Using in the OpenAI menu bar via cua-driver.",
+      "Dismiss Codex Computer Use's macOS menu bar pink dot and Software Cursor overlay. Uses silent macOS AXExtrasMenuBar AXPress first (zero mouse movement, works in any Accessibility-trusted host), falling back to cua-driver menu click only when Accessibility is unavailable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2897,19 +3175,7 @@ function runMcpServer() {
             },
           });
         } else if (name === "end_turn") {
-          let res;
-          try {
-            res = await sendToDaemonRaw({ op: "end", reason: "Stop" }, 8000);
-            if (res?.threadId && !res?.skyNotify?.ok && !res?.skyNotify?.pending) {
-              res.callerSkyNotify = await runSkyTurnEndedNotify({
-                threadId: res.threadId,
-                turnId: res.turnId,
-                waitMs: 500,
-              });
-            }
-          } catch {
-            res = { ended: false, reason: "daemon_not_running" };
-          }
+          const res = await runEndTurnWithFallback({ reason: "Stop", allowUiFallback: true, timeoutMs: 10000 });
           reply({
             jsonrpc: "2.0",
             id,
@@ -3015,8 +3281,8 @@ Usage:
     --include-docs                          Include full 19KB cua_repl docs on first call
     --full-output                           Disable >32KB/800-line text spill-to-disk truncation
     --json                                  Emit raw JSON result including timing metadata
-  codex-cu-bridge end                       Notify cua_repl + SkyComputerUseClient turn-ended
-  codex-cu-bridge release [app...]          Dismiss macOS CU pink dot & Software Cursor (uses cua-driver UI fallback when needed)
+  codex-cu-bridge end [--no-ui-fallback]    End active turn and silently dismiss macOS pink dot & Software Cursor for touched apps
+  codex-cu-bridge release [app...]          Dismiss macOS CU pink dot & Software Cursor (silent AX press first, cua-driver fallback when needed)
     --all                                   Release all active Stop Using entries (default: apps touched by this session)
     --touched-only                          Only release apps touched by this session; do nothing if none recorded
     --dry-run                               List active Stop Using items without clicking
@@ -3150,19 +3416,13 @@ async function runCli(argv) {
   }
 
   if (cmd === "end") {
-    try {
-      const res = await sendToDaemonRaw({ op: "end", reason: "Stop" }, 8000);
-      if (res?.threadId && !res?.skyNotify?.ok) {
-        res.callerSkyNotify = await runSkyTurnEndedNotify({
-          threadId: res.threadId,
-          turnId: res.turnId,
-          waitMs: 1200,
-        });
-      }
-      console.log(JSON.stringify(res));
-    } catch {
-      console.log(JSON.stringify({ ended: false, reason: "daemon_not_running" }));
-    }
+    const noUiFallback = rest.includes("--no-ui-fallback");
+    const res = await runEndTurnWithFallback({
+      reason: "Stop",
+      allowUiFallback: !noUiFallback,
+      timeoutMs: 10000,
+    });
+    console.log(JSON.stringify(res));
     return;
   }
 
@@ -3188,14 +3448,11 @@ async function runCli(argv) {
 
   if (cmd === "stop") {
     try {
-      const res = await sendToDaemonRaw({ op: "stop" }, 6000);
+      const res = await sendToDaemonRaw({ op: "stop" }, 7000);
       const te = res?.turnEnded;
-      if (te?.threadId && !te?.skyNotify?.ok) {
-        await runSkyTurnEndedNotify({
-          threadId: te.threadId,
-          turnId: te.turnId,
-          waitMs: 1200,
-        });
+      if (te?.pinkDotCleared === false && Array.isArray(te?.touchedApps) && te.touchedApps.length > 0) {
+        const targets = te.touchedApps.flatMap((t) => [t.appId, t.appName].filter(Boolean));
+        releaseViaAxMenu({ targets, all: false, waitMs: 2500 });
       }
       console.log("Stopped codex-cu-bridge daemon.");
     } catch {
