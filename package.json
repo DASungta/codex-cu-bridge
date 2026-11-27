@@ -1,7 +1,7 @@
 {
   "name": "codex-cu-bridge",
   "version": "0.5.1",
-  "description": "Lightweight zero-dependency CLI & MCP bridge to OpenAI Codex's native macOS Sky Computer Use engine (cua_repl) via codex app-server — zero Codex LLM tokens, local App allowlist, and macOS menu bar cleanup.",
+  "description": "零依赖 macOS CLI & MCP 桥接工具：零 Token 复用 Codex 原生 Sky Computer Use 引擎 | Zero-dependency CLI & MCP bridge to OpenAI Codex's native macOS Sky Computer Use engine (cua_repl) — zero Codex LLM tokens, Touch ID allowlist, and silent menu bar cleanup.",
   "type": "module",
   "license": "MIT",
   "author": "DASungta",
@@ -40,7 +40,7 @@
     "skills/codex-cu-bridge/SKILL.md",
     "install.sh",
     "README.md",
-    "README.zh-CN.md",
+    "README.en.md",
     "LICENSE"
   ],
   "scripts": {
