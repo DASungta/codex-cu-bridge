@@ -42,11 +42,11 @@ OpenAI Codex / ChatGPT 桌面端在 macOS 上内置了一套性能极佳的 Comp
 | 核心能力 | 实际收益 |
 | :--- | :--- |
 | **零 Codex Token 消耗** | 在临时 `codex app-server` thread 上直调 `cua_repl.js`，注入禁用 `model_provider` 与零 Token 熔断器（拦截任何意外 `turn/` 或 `item/` 活动）。 |
-| **单文件零 npm 依赖** | 核心仅一个 Node.js ESM 文件（[`src/bridge.mjs`](./src/bridge.mjs)）+ 可选 Swift 原生辅助工具（[`native/sky-menu-inspector.swift`](./native/sky-menu-inspector.swift)，支持 Vision OCR 与 Touch ID）。 |
-| **高隔离热 Daemon + 同步 MCP** | 常驻 Unix-socket Daemon（CLI 热调用 **~200–350 ms**）以隔离空 `CODEX_HOME` + 清洗环境变量启动 `cua_repl`；MCP `js` 同步阻塞等待最高 `120 s`，彻底消除 10s Shell 切后台截断。 |
+| **单文件零 npm 依赖** | 核心仅一个 Node.js ESM 文件（[`src/bridge.mjs`](./src/bridge.mjs)）+ 轻量原生 Swift 辅助工具（[`native/sky-menu-inspector.swift`](./native/sky-menu-inspector.swift)，负责静默 `AXExtrasMenuBar` 粉点清理、Vision OCR 兜底与 Touch ID 认证）。 |
+| **高隔离热 Daemon + 同步 MCP** | 常驻 Unix-socket Daemon（CLI 热调用 **~200–350 ms**）以隔离空 `CODEX_HOME`、清洗环境变量与每轮 UUID `turnId` 启动 `cua_repl`；MCP `js` 同步阻塞等待最高 `120 s`，彻底消除 10s Shell 切后台截断。 |
 | **内置 `cuaExt` 与输出防护** | 预置 `cuaExt`（`queryAX`、`findIndex`、`waitFor`、`wait`、`typeSafe`），截图默认落盘、`>32 KB` / `>800` 行文本自动溢出保存，并随仓附带 [`SKILL.md`](./skills/codex-cu-bridge/SKILL.md) 实战避坑指南。 |
 | **Touch ID 加固本地白名单** | 拦截 `mcpServer/elicitation/request` 获取精确 `bundleId`，热加载 `~/.config/codex-cu-bridge/allowlist.json`，支持 **`allow auth on` 开启 Touch ID / 密码保护**，未授权安全取消并提示 `[APPROVAL_REQUIRED]`。 |
-| **双链路 + Hook 生命周期回收** | `end` 先 `drain` 在途调用，再通过 `AXExtrasMenuBar` 静默 `AXPress` 真实回收本会话触达应用的粉点与悬浮光标（零鼠标移动 + 核验归零），支持 `install.sh --hooks` 注册 `Stop` Hook，并提供 [`cua-driver`](https://github.com/trycua/cua) UI 兜底。 |
+| **可核验静默粉点回收** | `end` 先 `drain` 在途调用，再通过 `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` 静默 `AXPress`（零鼠标移动、自动等待菜单异步同步并核验 `Software Cursor` 归零），支持 `install.sh --hooks` 注册 `Stop` Hook，无辅助功能权限时自动回退至 [`cua-driver`](https://github.com/trycua/cua)。 |
 
 > [!NOTE]
 > 本仓库**不包含任何 OpenAI 闭源二进制文件**，仅调用你本机已安装的 `codex app-server` 官方接口与标准 macOS Accessibility API。
@@ -87,7 +87,8 @@ flowchart TB
 - **macOS**，已安装 **Node.js >= 18**
 - 已安装 **Codex CLI**（`PATH` 中的 `codex`，或 `/Applications/ChatGPT.app` 内置的 `codex`）
 - 本机已通过 **ChatGPT / Codex 桌面端启用过一次 Computer Use**（确保 `/Applications/ChatGPT.app/Contents/Resources/cua_node/` 与 `~/.codex/computer-use/Codex Computer Use.app` 已获得辅助功能与屏幕录制权限）
-- *（可选，仅 `codex-cu-bridge release` UI 兜底需要）*：Xcode Command Line Tools（`swiftc`）与 [`cua-driver`](https://github.com/trycua/cua)
+- **Xcode Command Line Tools（`swiftc`）** 及宿主应用（终端、T3 Code、Cursor 或 Antigravity）的 **macOS 辅助功能权限**，用于编译和运行 `sky-menu-inspector`，完成静默 `AXExtrasMenuBar` 粉点清理与 Touch ID 校验
+- *（可选，仅无辅助功能权限的 UI 兜底需要）*：[`cua-driver`](https://github.com/trycua/cua)
 
 ### 安装
 
@@ -210,7 +211,7 @@ codex-cu-bridge stop                                     # 结束当前 turn 并
 | :--- | :--- | :--- |
 | `CODEX_HOME` | `~/.codex` | 宿主 Codex 目录，用于探测原生 `cua_repl` 与 `SkyComputerUseService` |
 | `CODEX_CU_CODEX_BIN` | 自动探测 | 自定义 `codex` 可执行文件路径 |
-| `CODEX_CU_TURN_IDLE_SEC` | `20` | 空闲多少秒后自动发送 `turn_ended` |
+| `CODEX_CU_TURN_IDLE_SEC` | `20` | 空闲多少秒后自动结束回合并静默清理粉点 |
 | `CODEX_CU_IDLE_TIMEOUT_SEC` | `180` | 空闲多少秒后后台 Daemon 自动退出 |
 | `CODEX_CU_MAX_OUTPUT_BYTES` | `32768` | 单次文本返回超出该字节数后自动落盘截断 |
 | `CODEX_CU_MAX_OUTPUT_LINES` | `800` | 单次文本返回超出该行数后自动落盘截断 |
@@ -226,8 +227,11 @@ OpenAI 的 `SkyComputerUseService` 会校验 `SkyComputerUseClient turn-ended` �
 
 | 宿主环境 | 清理链路 | 行为特点 |
 | :--- | :--- | :--- |
-| **已授予辅助功能权限的宿主**（T3 Code、Cursor、终端 / iTerm2、已授权的 Antigravity.app） | **`ax_menu_press`**（`end` / `end_turn` / `hook stop` / 20s 空闲 / `release`） | 静默向 ChatGPT 状态栏 `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` 发送 `AXPress`；**不移动鼠标、不弹菜单、不抢焦点、不依赖 Apple Events**，并轮询确认菜单项与 `Software Cursor` 归零（`pinkDotCleared: true`）。 |
+| **已授予辅助功能权限的宿主**（T3 Code、Cursor、终端 / iTerm2、已授权的 Antigravity.app） | **`ax_menu_press`**（`end` / `end_turn` / `hook stop` / 20s 空闲 / `release`） | 静默向 ChatGPT 状态栏 `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` 发送 `AXPress`（通过 `NSWorkspace` 动态匹配中英文应用名）；自动等待快速 `js` 调用后菜单项约 250–800 ms 的异步同步，**不移动鼠标、不弹菜单、不抢焦点、不依赖 Apple Events**，并轮询确认菜单项与 `Software Cursor` 双双归零（`pinkDotCleared: true`）。 |
 | **未授予辅助功能权限的宿主** | **`cua_driver_ui` 自动兜底**（显式 `end` / `end_turn` / `release`） | 若 `axTrusted: false`，自动回退至 `cua-driver` + Vision OCR 点击状态栏 `Stop Using`；若均不可用，则如实返回 `pinkDotCleared: false`，杜绝假阳性。 |
+
+> [!TIP]
+> 每个回合均使用独立 UUID `turnId`（`crypto.randomUUID()`），因此释放某个应用后立即开启下一轮、甚至重启 Daemon，都不会命中 Sky 的 `"This application session has been explicitly stopped by the user for this turn"` 拦截。随时可运行 `codex-cu-bridge doctor` 查看 `axTrusted`、`activeApps` 与 `swCursor` 实时状态。
 
 ---
 
@@ -256,7 +260,7 @@ node eval/mini6.mjs prompts    # 导出盲测提示词，用于横向评测不�
 | **白名单拦截延迟 (`denied` / `unlisted`)** | **76.7 / 76.2 ms** | 3 / 2 ms | 51 / 2 ms | 3 / 2 ms | 90 / 4 ms |
 | **宿主端 `end`（`skyNotify`）** | **180.4 ms (`113 ms`)** | 185.9 ms (`116 ms`) | **175.3 ms (`106 ms`)** | TCC 拦截¹ (`1,020 ms`) | TCC 拦截¹ (`1,021 ms`) |
 
-> <sup>1</sup> 独立版 `Antigravity.app` 因安装包缺少 `NSAppleEventsUsageDescription`，`SkyComputerUseClient turn-ended` 会被系统 `tccd` 静默拦截（`skyNotify.ok: false`）；实际粉点清理改由 `codex-cu-bridge release`（`cua-driver` + Vision OCR）完成。`v0.5.1` vs `v0.5.0` / `v0.4.1` 活跃时间对比、`GPT-6.1 Terra` 基准及逐项耗时拆解见 [`eval/README.md`](./eval/README.md)。
+> <sup>1</sup> 上表 `v0.5.1` 实测采集于静默 `AXExtrasMenuBar` 清理修复之前，当时 `end` 仍调用 `SkyComputerUseClient turn-ended`（实际会被 `SkyComputerUseService` 以 `RELAY_WITHOUT_TRUSTED_ANCESTOR` 拒绝却返回退出码 `0`，且在独立 `Antigravity.app` 上触发 TCC Apple Events 拦截）。当前 `main` 分支已通过 `ax_menu_press` 彻底替代该路径，在 T3 Code 与独立 `Antigravity.app` 上均可静默核验清零粉点与 `Software Cursor`（约 `1.1 s`，`pinkDotCleared: true`、`softwareCursorOnScreen: 0`）。`v0.5.1` vs `v0.5.0` / `v0.4.1` 活跃时间对比、`GPT-6.1 Terra` 基准及逐项耗时拆解见 [`eval/README.md`](./eval/README.md)。
 
 ---
 
@@ -274,7 +278,7 @@ node eval/mini6.mjs prompts    # 导出盲测提示词，用于横向评测不�
 | :--- | :--- | :--- | :---: | :--- |
 | **[amontlabs/lcu](https://github.com/amontlabs/lcu)** | 完整解耦套件 | 自定义 Broker + 扩展 | 支持（Chrome 扩展） | Touch ID 审批 + Claude Code 原生审批面板 |
 | **[tmustier/codex-computer-use-mcp](https://github.com/tmustier/codex-computer-use-mcp)** | MCP + Pi 适配器 | Computer Use Broker | 支持 | Broker 管理 |
-| **`codex-cu-bridge`** *（本仓库）* | **单文件 ESM、0 npm 依赖** | **官方 `codex app-server` JSON-RPC（隔离模式）** | 仅原生应用 | **热更新白名单 + Touch ID `allow auth` + 双链路/Hook 清理 + `doctor` + Mini6 评测集** |
+| **`codex-cu-bridge`** *（本仓库）* | **单文件 ESM、0 npm 依赖** | **官方 `codex app-server` JSON-RPC（隔离模式）** | 仅原生应用 | **热更新白名单 + Touch ID `allow auth` + 静默 AX 粉点回收 + `cua-driver` 兜底 + `doctor` + Mini6 评测集** |
 
 ---
 
@@ -283,7 +287,7 @@ node eval/mini6.mjs prompts    # 导出盲测提示词，用于横向评测不�
 ```text
 codex-cu-bridge/
 ├── src/bridge.mjs                    # 核心 CLI、Unix-socket Daemon、MCP Server 与白名单引擎
-├── native/sky-menu-inspector.swift   # 可选 Retina Vision OCR 与 Touch ID 辅助工具
+├── native/sky-menu-inspector.swift   # 原生 Swift 辅助工具：静默 AXExtrasMenuBar 清理、Vision OCR 与 Touch ID
 ├── skills/codex-cu-bridge/SKILL.md   # Agent Skill 及 macOS / 简体中文 AppKit 实战避坑指南
 ├── eval/                             # macOS-CU-Mini6 评测脚本、确定性校验器与实测文档
 ├── test/                             # 零依赖 node:test 测试套件（18 项单元与集成测试）

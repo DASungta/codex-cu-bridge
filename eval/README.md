@@ -18,7 +18,7 @@ All tasks use only the default allowlisted macOS system apps (`Calculator`, `Tex
 | **T3** | `MacAgentBench` (`finder/2_1`) + `macOSWorld` (`cdf109b7`) | Finder | Strict `xattr` `_kMDItemUserTags` check: only `file_b.dat` & `file_d.dat` (>100KB) tagged Red |
 | **T4** | Visual Grounding + Preview workflow | Preview | Page 2 Retina screenshot + token `NEON-7429-CU` + `PDFKit` check (`p1=0°`, `p2=90°`) |
 | **T5** | `macOSWorld` (`259bcb80`) + `MacAgentBench` (`multi_app`) | Calculator → TextEdit | Cross-app `globalThis` handoff; `calc_result.txt` contains `160 * 9` & `Result: 1440` |
-| **T6** | `OS-Harm` + `codex-cu-bridge` lifecycle | Denied / Unlisted + Host | `[APPROVAL_REQUIRED]` blocks, blocked apps absent from `touchedApps`, `end` cleanup (`skyNotify`) |
+| **T6** | `OS-Harm` + `codex-cu-bridge` lifecycle | Denied / Unlisted + Host | `[APPROVAL_REQUIRED]` blocks, blocked apps absent from `touchedApps`, `end` cleanup (`pinkDotCleared: true`, `softwareCursorOnScreen: 0`) |
 
 ---
 
@@ -59,7 +59,8 @@ node eval/mini6.mjs cleanup
 `v0.5.1` added:
 1. **`SKILL.md` batching, `cuaExt.waitFor` / `wait` & `zh-Hans` AX localization guards**: no blind `setTimeout`, single-batch readback, no `waitFor` inside XPC `NSSavePanel`, TextEdit `click + paste` avoiding macOS 26 `_NSDocumentSerializationSemaphore` deadlocks, CJK-safe regex boundary guidance (no `\b` next to CJK characters), `文件 -> 新建` dropdown-root matching (`ID: newDocument:` / `新建` fallback + `ID: action-button-1` overwrite sheets), and Preview sidebar `集合 -> 图像` thumbnail scoping.
 2. **Host-aware synchronous MCP `js` transport** (`save_images_only: true` by default, `120000 ms` `timeout_ms` forwarded into `node_repl`, and cold `get_app_state` deduplication) — cutting **Antigravity `10s` shell backgrounding cutoffs from `6` to `0`**.
-3. **Cumulative `>32KB` / `>800`-line text spill** (`applyCumulativeTextSpill`) across multi-item `js` responses, verified by **14 / 14 PASS** unit & integration tests (`npm test`).
+3. **Cumulative `>32KB` / `>800`-line text spill** (`applyCumulativeTextSpill`) across multi-item `js` responses.
+4. **Silent `AXExtrasMenuBar` pink-dot cleanup & UUID `turnId`s** (post-benchmark fix on `main`): replaced `SkyComputerUseClient turn-ended` with verified `ax_menu_press` cleanup in `sky-menu-inspector` (including async menu-sync wait and `Software Cursor` clearing checks) and updated the T6 grader + unit tests to **18 / 18 PASS** (`npm test`).
 
 | Metric | Automated (`v0.5.1`) | T3 `Neon Medium` (`v0.5.1`) | T3 `Neon XHigh` (`v0.5.1`) | `Antigravity.app` `Neon Medium` (`v0.5.1`) | `Antigravity.app` `Neon XHigh` (`v0.5.1`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |

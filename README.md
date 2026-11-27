@@ -42,11 +42,11 @@ OpenAI's Codex / ChatGPT macOS desktop app ships an exceptionally fast Computer 
 | Capability | What You Get |
 | :--- | :--- |
 | **Zero Codex LLM Tokens** | Invokes `cua_repl.js` directly on an ephemeral `codex app-server` thread with a disabled dummy provider and a protocol tripwire that aborts any unexpected `turn/` or `item/` activity. |
-| **Zero npm Dependencies** | Single ESM core ([`src/bridge.mjs`](./src/bridge.mjs)) plus an optional Swift helper ([`native/sky-menu-inspector.swift`](./native/sky-menu-inspector.swift)) for Vision OCR & Touch ID auth. |
-| **Fast Isolated Daemon & Sync MCP** | Persistent Unix-socket daemon (`~200–350 ms` warm CLI calls) runs `cua_repl` inside an isolated empty `CODEX_HOME` with a sanitized env, while MCP `js` blocks synchronously up to `120 s` to eliminate 10s shell async cutoffs. |
+| **Zero npm Dependencies** | Single ESM core ([`src/bridge.mjs`](./src/bridge.mjs)) plus a lightweight native Swift helper ([`native/sky-menu-inspector.swift`](./native/sky-menu-inspector.swift)) for silent `AXExtrasMenuBar` cleanup, Vision OCR fallback, and Touch ID auth. |
+| **Fast Isolated Daemon & Sync MCP** | Persistent Unix-socket daemon (`~200–350 ms` warm CLI calls) runs `cua_repl` inside an isolated empty `CODEX_HOME` with a sanitized env and per-turn UUID `turnId`s, while MCP `js` blocks synchronously up to `120 s` to eliminate 10s shell async cutoffs. |
 | **Built-in `cuaExt` & Output Guardrails** | Ships `cuaExt` (`queryAX`, `findIndex`, `waitFor`, `wait`, `typeSafe`), saves screenshots to disk by default, spills `>32 KB` / `>800`-line text outputs cleanly, and includes the [`SKILL.md`](./skills/codex-cu-bridge/SKILL.md) macOS automation playbook. |
 | **Touch ID–Hardened App Allowlist** | Intercepts `mcpServer/elicitation/request` by exact `bundleId` or display name, hot-reloads `~/.config/codex-cu-bridge/allowlist.json`, supports **Touch ID / password owner auth** (`allow auth on`), and cancels unlisted apps with `[APPROVAL_REQUIRED]`. |
-| **Dual-Path & Hook Lifecycle Cleanup** | Drains in-flight JS calls, silently dismisses touched apps via `AXExtrasMenuBar` (`AXPress`, zero mouse movement & verified `Software Cursor` clearing), supports host `Stop` hooks (`install.sh --hooks`), and falls back to [`cua-driver`](https://github.com/trycua/cua) when needed. |
+| **Verified Silent Pink-Dot Cleanup** | Drains in-flight JS calls, silently presses `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` (zero mouse movement, async menu-sync wait, verified `Software Cursor` teardown), supports host `Stop` hooks (`install.sh --hooks`), and falls back to [`cua-driver`](https://github.com/trycua/cua) when Accessibility is unavailable. |
 
 > [!NOTE]
 > This repository contains **zero OpenAI binaries** — it only communicates with the official `codex app-server` JSON-RPC interface and standard macOS Accessibility APIs already on your Mac.
@@ -87,7 +87,8 @@ flowchart TB
 - **macOS** with **Node.js >= 18**
 - **Codex CLI** (`codex` on `PATH`, or bundled inside `/Applications/ChatGPT.app`)
 - **ChatGPT / Codex Desktop Computer Use enabled once** on this Mac (ensuring `/Applications/ChatGPT.app/Contents/Resources/cua_node/` and `~/.codex/computer-use/Codex Computer Use.app` hold macOS Accessibility & Screen Recording permissions)
-- *(Optional, only for `codex-cu-bridge release` UI fallback)*: Xcode Command Line Tools (`swiftc`) and [`cua-driver`](https://github.com/trycua/cua)
+- **Xcode Command Line Tools (`swiftc`)** + **macOS Accessibility permission** for your host app (Terminal, T3 Code, Cursor, or Antigravity) to compile and run `sky-menu-inspector` for silent `AXExtrasMenuBar` pink-dot cleanup and Touch ID auth
+- *(Optional UI fallback only)*: [`cua-driver`](https://github.com/trycua/cua) for hosts running without macOS Accessibility permission
 
 ### Install
 
@@ -210,7 +211,7 @@ codex-cu-bridge stop                                     # End active turn and s
 | :--- | :--- | :--- |
 | `CODEX_HOME` | `~/.codex` | Ambient Codex installation directory used to discover `cua_repl` & `SkyComputerUseService` |
 | `CODEX_CU_CODEX_BIN` | auto-detected | Override path to the `codex` binary |
-| `CODEX_CU_TURN_IDLE_SEC` | `20` | Seconds of inactivity before automatic `turn_ended` |
+| `CODEX_CU_TURN_IDLE_SEC` | `20` | Seconds of inactivity before automatic `turn_ended` & silent pink-dot cleanup |
 | `CODEX_CU_IDLE_TIMEOUT_SEC` | `180` | Seconds of inactivity before the background daemon auto-exits |
 | `CODEX_CU_MAX_OUTPUT_BYTES` | `32768` | Inline text output byte threshold before spilling to disk |
 | `CODEX_CU_MAX_OUTPUT_LINES` | `800` | Inline text output line threshold before spilling to disk |
@@ -226,8 +227,11 @@ OpenAI's `SkyComputerUseService` enforces process-ancestry code-signature author
 
 | Host Environment | Cleanup Path | Behavior |
 | :--- | :--- | :--- |
-| **Hosts with macOS Accessibility** (T3 Code, Cursor, Terminal, iTerm2, Accessibility-granted Antigravity.app) | **`ax_menu_press`** (`end` / `end_turn` / `hook stop` / 20s idle / `release`) | Silently sends `AXPress` to `ChatGPT`'s `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` for session-touched apps (localized names resolved dynamically via `NSWorkspace`). **Zero mouse movement, zero menu popup, zero focus steal, no Apple Events**, verified until both menu items and `Software Cursor` clear (`pinkDotCleared: true`). |
+| **Hosts with macOS Accessibility** (T3 Code, Cursor, Terminal, iTerm2, Accessibility-granted Antigravity.app) | **`ax_menu_press`** (`end` / `end_turn` / `hook stop` / 20s idle / `release`) | Silently sends `AXPress` to `ChatGPT`'s `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` for session-touched apps (localized names resolved dynamically via `NSWorkspace`). Handles ChatGPT's ~250–800 ms async menu-sync delay after fast `js` calls, moves **zero** cursors / popups / focus, needs no Apple Events, and polls until both menu items and `Software Cursor` reach `0` (`pinkDotCleared: true`). |
 | **Hosts without macOS Accessibility** | **`cua_driver_ui` fallback** (explicit `end` / `end_turn` / `release`) | Automatically falls back to `cua-driver` + Vision OCR when `axTrusted: false`; if neither succeeds, truthfully returns `pinkDotCleared: false` instead of a false positive. |
+
+> [!TIP]
+> Each turn uses a fresh UUID `turnId` (`crypto.randomUUID()`), so releasing an app and starting a new turn — even across daemon restarts — never hits Sky's `"This application session has been explicitly stopped by the user for this turn"` blocklist. Run `codex-cu-bridge doctor` anytime to inspect `axTrusted`, `activeApps`, and `swCursor`.
 
 ---
 
@@ -256,7 +260,7 @@ node eval/mini6.mjs prompts    # Export prompts for blind LLM agent evaluation
 | **Allowlist Block (`denied` / `unlisted`)** | **76.7 / 76.2 ms** | 3 / 2 ms | 51 / 2 ms | 3 / 2 ms | 90 / 4 ms |
 | **Host Grader `end` (`skyNotify`)** | **180.4 ms (`113 ms`)** | 185.9 ms (`116 ms`) | **175.3 ms (`106 ms`)** | Blocked by TCC¹ (`1,020 ms`) | Blocked by TCC¹ (`1,021 ms`) |
 
-> <sup>1</sup> On standalone `Antigravity.app`, `SkyComputerUseClient turn-ended` fails `kTCCServiceAppleEvents` silently (`skyNotify.ok: false`) due to a missing `NSAppleEventsUsageDescription` in the app bundle; `codex-cu-bridge release` (`cua-driver` + Vision OCR) handles menu bar cleanup instead. See [`eval/README.md`](./eval/README.md) for the full `v0.5.1` vs `v0.5.0` vs `v0.4.1` active-time breakdown and `GPT-6.1 Terra` reference numbers.
+> <sup>1</sup> The `v0.5.1` benchmark rows above were recorded before the silent `AXExtrasMenuBar` cleanup fix, when `end` still invoked `SkyComputerUseClient turn-ended` (which exited `0` while being rejected by `SkyComputerUseService` with `RELAY_WITHOUT_TRUSTED_ANCESTOR`, and hit TCC Apple Events blocks on standalone `Antigravity.app`). On current `main`, `end` / `end_turn` / `release` clear the pink dot and `Software Cursor` silently via `ax_menu_press` (`~1.1 s` verified teardown, `pinkDotCleared: true`, `softwareCursorOnScreen: 0`) across both T3 Code and standalone `Antigravity.app`. See [`eval/README.md`](./eval/README.md) for the full `v0.5.1` vs `v0.5.0` vs `v0.4.1` active-time breakdown and `GPT-6.1 Terra` reference numbers.
 
 ---
 
@@ -274,7 +278,7 @@ node eval/mini6.mjs prompts    # Export prompts for blind LLM agent evaluation
 | :--- | :--- | :--- | :---: | :--- |
 | **[amontlabs/lcu](https://github.com/amontlabs/lcu)** | Full decoupling suite | Custom broker + extension | Yes (Chrome ext.) | Touch ID approval & Claude Code UI mods |
 | **[tmustier/codex-computer-use-mcp](https://github.com/tmustier/codex-computer-use-mcp)** | MCP + Pi adapter | Computer Use broker | Yes | Broker-managed |
-| **`codex-cu-bridge`** *(this repo)* | **Single ESM file, 0 npm deps** | **Official `codex app-server` JSON-RPC (isolated)** | Native apps only | **Hot-reload JSON allowlist + Touch ID `allow auth` + dual-path/hook cleanup + `doctor` + Mini6 eval** |
+| **`codex-cu-bridge`** *(this repo)* | **Single ESM file, 0 npm deps** | **Official `codex app-server` JSON-RPC (isolated)** | Native apps only | **Hot-reload JSON allowlist + Touch ID `allow auth` + silent AX pink-dot cleanup + `cua-driver` fallback + `doctor` + Mini6 eval** |
 
 ---
 
@@ -283,7 +287,7 @@ node eval/mini6.mjs prompts    # Export prompts for blind LLM agent evaluation
 ```text
 codex-cu-bridge/
 ├── src/bridge.mjs                    # Core CLI, Unix-socket daemon, MCP server & allowlist engine
-├── native/sky-menu-inspector.swift   # Optional Retina Vision OCR & Touch ID helper for menu bar release
+├── native/sky-menu-inspector.swift   # Native Swift helper: silent AXExtrasMenuBar cleanup, Vision OCR & Touch ID auth
 ├── skills/codex-cu-bridge/SKILL.md   # Agent Skill & macOS AppKit / zh-Hans reliability playbook
 ├── eval/                             # macOS-CU-Mini6 benchmark runner, graders & telemetry reports
 ├── test/                             # Zero-dependency node:test suite (18 unit & integration tests)
