@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -7,11 +7,11 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "0.4.1";
+const VERSION = "0.5.1";
 const HOME = os.homedir();
-const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, ".codex");
+const AMBIENT_CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, ".codex");
 const DEFAULT_SKY_CLIENT_BIN = path.join(
-  CODEX_HOME,
+  AMBIENT_CODEX_HOME,
   "computer-use",
   "Codex Computer Use.app",
   "Contents",
@@ -34,10 +34,16 @@ const REPO_ROOT = path.resolve(SELF_DIR, "..");
 const CONFIG_DIR = path.join(HOME, ".config", "codex-cu-bridge");
 const ALLOWLIST_PATH = path.join(CONFIG_DIR, "allowlist.json");
 const CACHE_DIR = path.join(HOME, "Library", "Caches", "codex-cu-bridge");
+const ISOLATED_CODEX_HOME = path.join(CACHE_DIR, "codex-home");
+const ISOLATED_WORK_DIR = path.join(CACHE_DIR, "work");
 const SOCKET_PATH = path.join(CACHE_DIR, "bridge.sock");
 const PID_PATH = path.join(CACHE_DIR, "bridge.pid");
 const DOCS_CACHE_PATH = path.join(CACHE_DIR, "cua_repl_docs.md");
 const SHOTS_DIR = path.join(CACHE_DIR, "screenshots");
+const OUTPUTS_DIR = path.join(CACHE_DIR, "outputs");
+const OPENAI_TEAM_ID = "2DC432GLL2";
+const MAX_INLINE_TEXT_BYTES = Number(process.env.CODEX_CU_MAX_OUTPUT_BYTES ?? "32768");
+const MAX_INLINE_TEXT_LINES = Number(process.env.CODEX_CU_MAX_OUTPUT_LINES ?? "800");
 const INSPECTOR_SRC_PATH = fs.existsSync(path.join(REPO_ROOT, "native", "sky-menu-inspector.swift"))
   ? path.join(REPO_ROOT, "native", "sky-menu-inspector.swift")
   : path.join(SELF_DIR, "sky-menu-inspector.swift");
@@ -48,6 +54,7 @@ const DEFAULT_IDLE_TIMEOUT_SEC = Number(process.env.CODEX_CU_IDLE_TIMEOUT_SEC ??
 const DEFAULT_ALLOWLIST = {
   mode: "allowlist", // "allowlist" | "ask" | "allow-all"
   persist: "session", // "once" | "session"
+  requireOwnerAuth: false,
   allowedApps: [
     "com.apple.finder",
     "com.apple.Safari",
@@ -64,17 +71,251 @@ const DEFAULT_ALLOWLIST = {
   ],
 };
 
-function ensureDir(dir) {
-  fs.mkdirSync(dir, { recursive: true });
+function ensureDir(dir, mode = undefined) {
+  fs.mkdirSync(dir, { recursive: true, ...(mode ? { mode } : {}) });
+}
+
+const signatureCache = new Map();
+
+function readPlistValue(appPath, key) {
+  try {
+    const res = spawnSync(
+      "/usr/bin/plutil",
+      ["-extract", key, "raw", path.join(appPath, "Contents", "Info.plist")],
+      { encoding: "utf8", timeout: 4000 },
+    );
+    const value = (res.stdout || "").trim();
+    return res.status === 0 && value ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function discoverChatGptApps() {
+  const defaults = [
+    "/Applications/ChatGPT.app",
+    path.join(HOME, "Applications", "ChatGPT.app"),
+  ];
+  let spotlightApps = [];
+  if (process.platform === "darwin") {
+    try {
+      const res = spawnSync(
+        "/usr/bin/mdfind",
+        ['kMDItemCFBundleIdentifier == "com.openai.codex"'],
+        { encoding: "utf8", timeout: 4000 },
+      );
+      if (res.status === 0) {
+        spotlightApps = (res.stdout || "")
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l.endsWith(".app"));
+      }
+    } catch {}
+  }
+  const seen = new Set();
+  const out = [];
+  for (const app of [...defaults, ...spotlightApps]) {
+    if (!app || seen.has(app)) continue;
+    seen.add(app);
+    try {
+      if (fs.existsSync(app)) out.push(app);
+    } catch {}
+  }
+  return out;
+}
+
+function verifyOpenAiSignature(binaryPath) {
+  if (!binaryPath || !fs.existsSync(binaryPath)) {
+    return { ok: false, binaryPath: binaryPath || null, teamId: null, identifier: null, error: "Binary not found" };
+  }
+  let canonical = binaryPath;
+  let mtimeMs = 0;
+  try {
+    canonical = fs.realpathSync(binaryPath);
+    mtimeMs = fs.statSync(canonical).mtimeMs;
+  } catch {}
+  if (/\.(?:js|mjs|cjs|sh)$/iu.test(canonical)) {
+    return {
+      ok: null,
+      skipped: true,
+      reason: "script_wrapper",
+      binaryPath: canonical,
+      teamId: null,
+      identifier: null,
+    };
+  }
+  const cacheKey = `${canonical}:${mtimeMs}`;
+  if (signatureCache.has(cacheKey)) {
+    return signatureCache.get(cacheKey);
+  }
+  let result;
+  if (process.platform !== "darwin") {
+    result = { ok: false, binaryPath: canonical, teamId: null, identifier: null, error: "non_darwin" };
+  } else {
+    const verify = spawnSync("/usr/bin/codesign", ["--verify", "--strict", canonical], {
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    if (verify.status !== 0) {
+      const reason = (verify.stderr || verify.stdout || verify.error?.message || "codesign --verify failed")
+        .trim()
+        .split("\n")[0];
+      result = { ok: false, binaryPath: canonical, teamId: null, identifier: null, error: reason };
+    } else {
+      const details = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=2", canonical], {
+        encoding: "utf8",
+        timeout: 30000,
+      });
+      const text = `${details.stdout || ""}\n${details.stderr || ""}`;
+      const teamMatch = /(?:^|\n)TeamIdentifier=([^\r\n]+)/u.exec(text);
+      const idMatch = /(?:^|\n)Identifier=([^\r\n]+)/u.exec(text);
+      const teamId = teamMatch?.[1]?.trim() || null;
+      const identifier = idMatch?.[1]?.trim() || null;
+      const ok = details.status === 0 && teamId === OPENAI_TEAM_ID;
+      result = {
+        ok,
+        binaryPath: canonical,
+        teamId,
+        identifier,
+        ...(ok ? {} : { error: `Unexpected TeamIdentifier (${teamId || "none"}, expected ${OPENAI_TEAM_ID})` }),
+      };
+    }
+  }
+  signatureCache.set(cacheKey, result);
+  return result;
+}
+
+function resolveOfficialCuaReplConfig() {
+  const cacheBase = path.join(AMBIENT_CODEX_HOME, "plugins", "cache", "openai-bundled", "unified-computer-use");
+  if (!fs.existsSync(cacheBase)) return null;
+
+  const apps = discoverChatGptApps();
+  const candidates = [];
+  for (const app of apps) {
+    const ver = readPlistValue(app, "CFBundleShortVersionString");
+    if (ver) candidates.push(path.join(cacheBase, ver, ".mcp.json"));
+  }
+  try {
+    const dirs = fs
+      .readdirSync(cacheBase, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    for (const d of dirs) {
+      candidates.push(path.join(cacheBase, d, ".mcp.json"));
+    }
+  } catch {}
+
+  for (const cfgPath of [...new Set(candidates)]) {
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      const cuaRepl = parsed?.mcpServers?.cua_repl;
+      if (!cuaRepl || typeof cuaRepl.command !== "string" || !fs.existsSync(cuaRepl.command)) continue;
+      // Preserve official args (including --require-browser-access) and command intact.
+      const server = {
+        ...cuaRepl,
+        enabled: true,
+        cwd: ISOLATED_WORK_DIR,
+        env: {
+          ...(cuaRepl.env && typeof cuaRepl.env === "object" ? cuaRepl.env : {}),
+          HOME,
+          CODEX_HOME: AMBIENT_CODEX_HOME,
+        },
+      };
+      return {
+        configPath: cfgPath,
+        server,
+        nodeReplPath: cuaRepl.command,
+      };
+    } catch {}
+  }
+  return null;
+}
+
+export function toToml(value) {
+  if (value === null || value === undefined) {
+    throw new Error("TOML has no null/undefined value");
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => toToml(item)).join(", ")}]`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value).filter(([, v]) => v !== undefined);
+    return `{ ${entries.map(([k, v]) => `${JSON.stringify(k)} = ${toToml(v)}`).join(", ")} }`;
+  }
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007F");
+}
+
+const SAFE_PASSTHROUGH_ENV_KEYS = [
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "SHELL",
+  "TERM",
+  "__CF_USER_TEXT_ENCODING",
+  "XPC_FLAGS",
+  "XPC_SERVICE_NAME",
+  "Apple_PubSub_Socket_Render",
+  "DISPLAY",
+];
+
+export function buildSanitizedEnv({
+  env = process.env,
+  home = HOME,
+  codexHome = AMBIENT_CODEX_HOME,
+  tmpDir = os.tmpdir(),
+} = {}) {
+  const clean = {};
+  for (const key of SAFE_PASSTHROUGH_ENV_KEYS) {
+    const val = env?.[key];
+    if (typeof val === "string" && val.length > 0) {
+      clean[key] = val;
+    }
+  }
+  clean.HOME = home;
+  clean.CODEX_HOME = codexHome;
+  clean.TMPDIR = tmpDir;
+  clean.NO_COLOR = "1";
+  clean.CLICOLOR = "0";
+  return clean;
+}
+
+function isExecutableAvailable(bin) {
+  if (!bin) return false;
+  if (bin.includes(path.sep)) {
+    try {
+      fs.accessSync(bin, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const res = spawnSync("/usr/bin/which", [bin], { encoding: "utf8", timeout: 2000 });
+    return res.status === 0 && Boolean((res.stdout || "").trim());
+  } catch {
+    return false;
+  }
 }
 
 function resolveCodexBinary() {
+  const appCodexCandidates = [];
+  for (const app of discoverChatGptApps()) {
+    appCodexCandidates.push(
+      path.join(app, "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"),
+      path.join(app, "Contents", "Resources", "codex"),
+    );
+  }
   const candidates = [
     process.env.CODEX_CU_CODEX_BIN,
     path.join(HOME, ".local", "bin", "codex"),
     "/opt/homebrew/bin/codex",
     "/usr/local/bin/codex",
-    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    ...appCodexCandidates,
   ].filter(Boolean);
   for (const candidate of candidates) {
     try {
@@ -86,7 +327,7 @@ function resolveCodexBinary() {
 }
 
 function readConfiguredMcpServerNames() {
-  const configPath = path.join(CODEX_HOME, "config.toml");
+  const configPath = path.join(AMBIENT_CODEX_HOME, "config.toml");
   const names = new Set();
   try {
     const raw = fs.readFileSync(configPath, "utf8");
@@ -102,7 +343,7 @@ function readConfiguredMcpServerNames() {
 }
 
 function resolveSkyTurnEndedCommand() {
-  const configPath = path.join(CODEX_HOME, "config.toml");
+  const configPath = path.join(AMBIENT_CODEX_HOME, "config.toml");
   try {
     const raw = fs.readFileSync(configPath, "utf8");
     const m = /^\s*notify\s*=\s*(\[[^\n]+\])/mu.exec(raw);
@@ -137,7 +378,7 @@ function runSkyTurnEndedNotify({ threadId, turnId, waitMs = 1500 }) {
     type: "agent-turn-complete",
     "thread-id": String(threadId || ""),
     "turn-id": String(turnId || "turn-1"),
-    cwd: CODEX_HOME,
+    cwd: AMBIENT_CODEX_HOME,
     "input-messages": [],
     "last-assistant-message": "",
   });
@@ -147,9 +388,9 @@ function runSkyTurnEndedNotify({ threadId, turnId, waitMs = 1500 }) {
     let child;
     try {
       child = spawn(cmd.bin, [...cmd.args, payload], {
-        cwd: CODEX_HOME,
+        cwd: AMBIENT_CODEX_HOME,
         stdio: "ignore",
-        env: process.env,
+        env: buildSanitizedEnv({ codexHome: AMBIENT_CODEX_HOME }),
       });
     } catch (err) {
       resolve({ attempted: true, ok: false, error: err?.message || String(err) });
@@ -200,7 +441,10 @@ function runSkyTurnEndedNotify({ threadId, turnId, waitMs = 1500 }) {
 function ensureAllowlistFile() {
   ensureDir(CONFIG_DIR);
   if (!fs.existsSync(ALLOWLIST_PATH)) {
-    fs.writeFileSync(ALLOWLIST_PATH, JSON.stringify(DEFAULT_ALLOWLIST, null, 2) + "\n", "utf8");
+    fs.writeFileSync(ALLOWLIST_PATH, JSON.stringify(DEFAULT_ALLOWLIST, null, 2) + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
   }
 }
 
@@ -211,6 +455,7 @@ function loadAllowlist() {
     return {
       mode: ["allowlist", "ask", "allow-all"].includes(parsed.mode) ? parsed.mode : "allowlist",
       persist: parsed.persist === "once" ? "once" : "session",
+      requireOwnerAuth: Boolean(parsed.requireOwnerAuth),
       allowedApps: Array.isArray(parsed.allowedApps) ? parsed.allowedApps.map(String) : [],
       deniedApps: Array.isArray(parsed.deniedApps) ? parsed.deniedApps.map(String) : [],
     };
@@ -221,7 +466,13 @@ function loadAllowlist() {
 
 function saveAllowlist(policy) {
   ensureDir(CONFIG_DIR);
-  fs.writeFileSync(ALLOWLIST_PATH, JSON.stringify(policy, null, 2) + "\n", "utf8");
+  fs.writeFileSync(ALLOWLIST_PATH, JSON.stringify(policy, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  try {
+    fs.chmodSync(ALLOWLIST_PATH, 0o600);
+  } catch {}
 }
 
 function matchPattern(pattern, value) {
@@ -342,6 +593,448 @@ export function isNotApprovedContent(content) {
   );
 }
 
+function _cuaExtQueryAX(axText, query, opts = {}) {
+  const raw = String(axText ?? "");
+  if (!raw) return "";
+  const lines = raw.split(/\r?\n/u);
+  const maxMatches = Number(opts?.maxMatches ?? 80);
+  let matcher;
+  if (query instanceof RegExp) {
+    matcher = (line) => {
+      if (query.global || query.sticky) query.lastIndex = 0;
+      return query.test(line);
+    };
+  } else {
+    const terms = String(query ?? "")
+      .split("|")
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    if (terms.length === 0) {
+      return lines.slice(0, maxMatches).join("\n");
+    }
+    matcher = (line) => {
+      const lower = line.toLowerCase();
+      return terms.some((t) => lower.includes(t));
+    };
+  }
+
+  const isWindowHeader = (line) => /^Window:/iu.test(line.trim());
+  const isElementLine = (line) => /^[\t ]*\d+\s/u.test(line);
+  const depthOf = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return 999999;
+    if (isWindowHeader(line)) return -1;
+    const tabMatch = /^(\t+)/u.exec(line);
+    if (tabMatch) return tabMatch[1].length;
+    const spaceMatch = /^( +)/u.exec(line);
+    if (spaceMatch) return spaceMatch[1].length;
+    return 0;
+  };
+
+  // Track the owning element/window line so multi-line Value: continuations at column 0 keep full ancestry.
+  const ownerOf = new Array(lines.length).fill(-1);
+  let currentOwner = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (isWindowHeader(line) || isElementLine(line)) {
+      currentOwner = i;
+      ownerOf[i] = i;
+    } else {
+      ownerOf[i] = currentOwner;
+    }
+  }
+
+  const matchedIndices = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() && matcher(lines[i])) {
+      matchedIndices.push(i);
+      if (matchedIndices.length >= maxMatches) break;
+    }
+  }
+  if (matchedIndices.length === 0) return "";
+
+  const keep = new Set();
+  for (const idx of matchedIndices) {
+    keep.add(idx);
+    const ownerIdx = ownerOf[idx];
+    const anchorIdx = ownerIdx >= 0 ? ownerIdx : idx;
+    keep.add(anchorIdx);
+    let minDepth = depthOf(lines[anchorIdx]);
+    for (let j = anchorIdx - 1; j >= 0; j--) {
+      const line = lines[j];
+      if (!line.trim() || (!isWindowHeader(line) && !isElementLine(line))) continue;
+      const d = depthOf(line);
+      if (d < minDepth) {
+        keep.add(j);
+        minDepth = d;
+      }
+      if (isWindowHeader(line)) break;
+    }
+  }
+
+  return lines.filter((_, i) => keep.has(i)).join("\n");
+}
+
+function _cuaExtFindIndex(axText, matcher) {
+  const lines = String(axText ?? "").split(/\r?\n/u);
+  let pred;
+  if (typeof matcher === "function") {
+    pred = matcher;
+  } else if (matcher instanceof RegExp) {
+    pred = (line) => {
+      if (matcher.global || matcher.sticky) matcher.lastIndex = 0;
+      return matcher.test(line);
+    };
+  } else {
+    const raw = String(matcher ?? "");
+    if (!raw) return null;
+    if (raw.includes("|")) {
+      const terms = raw
+        .split("|")
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      if (terms.length === 0) return null;
+      pred = (line) => {
+        const lower = line.toLowerCase();
+        return terms.some((t) => lower.includes(t));
+      };
+    } else {
+      pred = (line) => line.includes(raw);
+    }
+  }
+  for (const line of lines) {
+    const m = /^\s*(\d+)\b/u.exec(line);
+    if (!m) continue;
+    if (pred(line)) return Number(m[1]);
+  }
+  return null;
+}
+
+function _cuaExtSplitSegments(text) {
+  const raw = String(text ?? "");
+  if (!raw) return [];
+  const steps = [];
+  const controlParts = raw.split(/(\r\n|\n|\r|\t)/u);
+  for (const part of controlParts) {
+    if (!part) continue;
+    if (part === "\r\n" || part === "\n" || part === "\r") {
+      steps.push({ kind: "key", key: "Return" });
+    } else if (part === "\t") {
+      steps.push({ kind: "key", key: "Tab" });
+    } else {
+      const runs = part.match(/[\x20-\x7e]+|[^\x20-\x7e]+/gu) || [];
+      for (const run of runs) {
+        if (/^[\x20-\x7e]+$/u.test(run)) {
+          steps.push({ kind: "typeText", text: run });
+        } else {
+          steps.push({ kind: "paste", text: run });
+        }
+      }
+    }
+  }
+  return steps;
+}
+
+async function _cuaExtTypeSafe(app, text) {
+  if (!app) throw new TypeError("typeSafe requires an app handle");
+  const steps = _cuaExtSplitSegments(text);
+  for (const step of steps) {
+    if (step.kind === "key") {
+      await app.pressKey(step.key);
+    } else if (step.kind === "typeText") {
+      await app.typeText(step.text);
+    } else {
+      await app.paste(step.text);
+    }
+  }
+  return steps.length;
+}
+
+function _cuaExtWait(ms = 350) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
+
+async function _cuaExtWaitFor(app, matcher, opts = {}) {
+  if (!app || typeof app.getAXState !== "function") {
+    throw new TypeError("waitFor requires an app handle");
+  }
+  const initialDelayMs = Math.max(0, Number(opts?.initialDelayMs ?? 0));
+  if (initialDelayMs > 0) {
+    await _cuaExtWait(initialDelayMs);
+  }
+  const timeoutMs = Math.max(100, Number(opts?.timeoutMs ?? 2500));
+  const intervalMs = Math.max(50, Number(opts?.intervalMs ?? 150));
+  const disableDiffing = opts?.disableDiffing !== false;
+  const deadline = Date.now() + timeoutMs;
+  const matchesRaw = (ax) => {
+    const text = String(ax ?? "");
+    if (typeof matcher === "function") {
+      return text.split(/\r?\n/u).some((line) => matcher(line));
+    }
+    if (matcher instanceof RegExp) {
+      if (matcher.global || matcher.sticky) matcher.lastIndex = 0;
+      return matcher.test(text);
+    }
+    const raw = String(matcher ?? "");
+    if (!raw) return false;
+    if (raw.includes("|")) {
+      const terms = raw
+        .split("|")
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      const lower = text.toLowerCase();
+      return terms.some((t) => lower.includes(t));
+    }
+    return text.includes(raw);
+  };
+  let lastAx = "";
+  for (;;) {
+    lastAx = String(await app.getAXState({ emit: false, disableDiffing }));
+    const idx = _cuaExtFindIndex(lastAx, matcher);
+    if (idx !== null) {
+      return { found: true, index: idx, ax: lastAx };
+    }
+    if (matchesRaw(lastAx)) {
+      return { found: true, index: null, ax: lastAx };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { found: false, index: null, ax: lastAx };
+    }
+    await _cuaExtWait(Math.min(intervalMs, Math.max(50, remaining)));
+  }
+}
+
+function _cuaExtInstallFastCache() {
+  const comp = globalThis.cua?.computer;
+  if (!comp || comp._cuFastWrapped || typeof comp.get_app_state !== "function") return;
+  comp._cuFastWrapped = true;
+  let actionSeq = 0;
+  let lastByApp = new Map();
+  const origGetAppState = comp.get_app_state.bind(comp);
+  comp.get_app_state = async (req, ...rest) => {
+    const appKey = typeof req?.app === "string" ? req.app.trim().toLowerCase() : "";
+    const cached = appKey ? lastByApp.get(appKey) : null;
+    if (
+      req?.disableDiff === true &&
+      cached &&
+      cached.seq === actionSeq &&
+      Date.now() - cached.at <= 350
+    ) {
+      return cached.value;
+    }
+    const seqAtCall = actionSeq;
+    let value;
+    try {
+      value = await origGetAppState(req, ...rest);
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      if (/timeoutReached|SCStreamErrorDomain|-3811/iu.test(msg)) {
+        await _cuaExtWait(600);
+        value = await origGetAppState(req, ...rest);
+      } else {
+        throw err;
+      }
+    }
+    if (seqAtCall === actionSeq && value && typeof value === "object") {
+      const entry = { value, at: Date.now(), seq: seqAtCall };
+      if (appKey) lastByApp.set(appKey, entry);
+      if (typeof value.app === "string" && value.app.trim()) {
+        lastByApp.set(value.app.trim().toLowerCase(), entry);
+      }
+    }
+    return value;
+  };
+  for (const m of [
+    "click",
+    "press_key",
+    "type_text",
+    "paste",
+    "set_value",
+    "scroll",
+    "drag",
+    "perform_secondary_action",
+    "select_text",
+  ]) {
+    if (typeof comp[m] === "function") {
+      const orig = comp[m].bind(comp);
+      comp[m] = (...args) => {
+        actionSeq += 1;
+        lastByApp.clear();
+        return orig(...args);
+      };
+    }
+  }
+}
+
+export function createCuaExtHelpers() {
+  return {
+    queryAX: _cuaExtQueryAX,
+    findIndex: _cuaExtFindIndex,
+    splitTypeSafeSegments: _cuaExtSplitSegments,
+    typeSafe: _cuaExtTypeSafe,
+    wait: _cuaExtWait,
+    waitFor: _cuaExtWaitFor,
+  };
+}
+
+export const CUA_EXT_BOOTSTRAP =
+  `globalThis.cuaExt ??= (() => {\n` +
+  `  ${_cuaExtQueryAX.toString()}\n` +
+  `  ${_cuaExtFindIndex.toString()}\n` +
+  `  ${_cuaExtSplitSegments.toString()}\n` +
+  `  ${_cuaExtTypeSafe.toString()}\n` +
+  `  ${_cuaExtWait.toString()}\n` +
+  `  ${_cuaExtWaitFor.toString()}\n` +
+  `  ${_cuaExtInstallFastCache.toString()}\n` +
+  `  return { queryAX: _cuaExtQueryAX, findIndex: _cuaExtFindIndex, typeSafe: _cuaExtTypeSafe, wait: _cuaExtWait, waitFor: _cuaExtWaitFor, _installFastCache: _cuaExtInstallFastCache };\n` +
+  `})();\n` +
+  `globalThis.cuaExt._installFastCache?.();\n`;
+
+export function spillLargeTextIfNeeded(
+  text,
+  {
+    fullOutput = false,
+    maxBytes = MAX_INLINE_TEXT_BYTES,
+    maxLines = MAX_INLINE_TEXT_LINES,
+    outDir = OUTPUTS_DIR,
+  } = {},
+) {
+  const raw = String(text ?? "");
+  if (fullOutput) return { spilled: false, text: raw };
+  const bytes = Buffer.byteLength(raw, "utf8");
+  const lines = raw.split(/\r?\n/u);
+  if (bytes <= maxBytes && lines.length <= maxLines) {
+    return { spilled: false, text: raw };
+  }
+  ensureDir(outDir);
+  const filename = `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.txt`;
+  const fullPath = path.join(outDir, filename);
+  fs.writeFileSync(fullPath, raw, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(fullPath, 0o600);
+  } catch {}
+  try {
+    const files = fs
+      .readdirSync(outDir)
+      .filter((f) => f.startsWith("out-") && f.endsWith(".txt"))
+      .sort();
+    while (files.length > 50) {
+      const old = files.shift();
+      if (old) fs.rmSync(path.join(outDir, old), { force: true });
+    }
+  } catch {}
+
+  const headCount = 40;
+  const tailCount = 25;
+  const omitted = Math.max(0, lines.length - headCount - tailCount);
+  let preview;
+  if (lines.length > headCount + tailCount) {
+    preview =
+      lines.slice(0, headCount).join("\n") +
+      `\n... [truncated ${omitted} lines (${bytes} bytes total); full output saved to: ${fullPath}] ...\n` +
+      lines.slice(-tailCount).join("\n");
+  } else {
+    const headBytes = raw.slice(0, Math.min(4096, raw.length));
+    preview =
+      headBytes +
+      `\n... [truncated (${bytes} bytes total, ${lines.length} lines); full output saved to: ${fullPath}] ...`;
+  }
+  preview +=
+    `\n[HINT] Output exceeded inline limit. Filter AX trees in JS with \`getAXState({ emit: false })\` and \`cuaExt.queryAX(ax, "keyword")\` (or pass \`--full-output\` if needed).`;
+  return { spilled: true, path: fullPath, bytes, lines: lines.length, text: preview };
+}
+
+export function applyCumulativeTextSpill(
+  text,
+  budget = { usedBytes: 0, usedLines: 0 },
+  {
+    fullOutput = false,
+    maxBytes = MAX_INLINE_TEXT_BYTES,
+    maxLines = MAX_INLINE_TEXT_LINES,
+    outDir = OUTPUTS_DIR,
+  } = {},
+) {
+  const remainingBytes = Math.max(2048, maxBytes - (budget.usedBytes || 0));
+  const remainingLines = Math.max(80, maxLines - (budget.usedLines || 0));
+  const spilled = spillLargeTextIfNeeded(text, {
+    fullOutput,
+    maxBytes: remainingBytes,
+    maxLines: remainingLines,
+    outDir,
+  });
+  budget.usedBytes = (budget.usedBytes || 0) + Buffer.byteLength(spilled.text, "utf8");
+  budget.usedLines = (budget.usedLines || 0) + spilled.text.split(/\r?\n/u).length;
+  return spilled;
+}
+
+export function getRuntimeHints({ isError = false, content = [] } = {}) {
+  if (!isError) return [];
+  const joined = (content ?? [])
+    .filter((item) => item?.type === "text" && typeof item.text === "string")
+    .map((item) => item.text)
+    .join("\n");
+  if (!joined) return [];
+
+  const hints = [];
+  if (/Re-query the latest state with `get_app_state`/iu.test(joined)) {
+    hints.push(
+      "[HINT] Stale AX state: call `await app.getAXState({ emit: false, disableDiffing: true })` at the start of the script before sending actions.",
+    );
+  }
+  if (/explicitly stopped by the user for this turn/iu.test(joined)) {
+    hints.push(
+      "[HINT] Sky ended this app's session for the current turn (common after closing an NSSavePanel or switching apps). Run `codex-cu-bridge end` to start a fresh turn, then retry.",
+    );
+  }
+  if (/noWindowsAvailable|timeoutReached|js execution timed out;\s*kernel reset/iu.test(joined)) {
+    hints.push(
+      "[HINT] AppKit/Sky timed out or reported noWindowsAvailable (common with NSSavePanel/Shift+Cmd+G or chaining Cmd+N/Shift+Cmd+T/setValue/Cmd+S without settling). Pause 350–500 ms (`await cuaExt.wait(400)`) between document/sheet shortcuts, navigate Save panels via ColumnView or PathTextField, and if `cua.getApp()` itself times out, force-kill the wedged app (`pkill -9 -x <App>`) and reopen.",
+    );
+  }
+  if (/coordinate must include finite x and y coordinates|elementIndex must be an integer/iu.test(joined)) {
+    hints.push(
+      "[HINT] Passed null/undefined element index to click()/setValue(). Guard lookups first (note: empty TextEdit areas omit the 'ID:' prefix — match 'First Text View').",
+    );
+  }
+  if (/elementHasNoFrame/iu.test(joined)) {
+    hints.push(
+      "[HINT] Target AX element has a 0x0 frame (e.g., hidden AllClear/Delete toggle in Calculator). Use keyboard shortcuts like pressKey('Escape') / typeText() or verify visibility before clicking.",
+    );
+  }
+  if (/Screenshot unavailable/iu.test(joined)) {
+    hints.push(
+      "[HINT] Screenshot blocked by an open menu or overlay. Dismiss menus with pressKey('Escape') or performSecondaryAction(0, 'Cancel') before getScreenshot().",
+    );
+  }
+  if (/keyPressIncludedNoNonModifierKeys/iu.test(joined)) {
+    hints.push(
+      "[HINT] pressKey() requires a non-modifier key. To enter text or /paths reliably under Chinese IME, use AX setValue() or paste() instead of bare modifier toggles.",
+    );
+  }
+  if (/SCStreamErrorDomain|-3811/iu.test(joined)) {
+    hints.push(
+      "[HINT] ScreenCaptureKit stream interrupted (common after window mode/size transitions). Re-acquire the app handle via `await cua.getApp(\"<bundleId>\")` and retry.",
+    );
+  }
+  if (/Sky Computer Use (?:native pipe|service) startup (?:request )?failed/iu.test(joined)) {
+    hints.push(
+      "[HINT] SkyComputerUseService pipe is stuck or unavailable. Run `codex-cu-bridge doctor` or restart the helper with `pkill -f MacOS/SkyComputerUseService` (it auto-relaunches on the next call).",
+    );
+  }
+  if (/Cannot verify browser access|requires caller identity/iu.test(joined)) {
+    hints.push(
+      "[HINT] Codex's turn-scoped browser plugin requires an interactive ChatGPT turn. Use Playwright / Chrome DevTools MCP for web DOM, or automate the browser window via `await cua.getApp(\"com.google.Chrome\")` / `\"com.apple.Safari\"`.",
+    );
+  }
+  if (/not allowed to use the app/iu.test(joined)) {
+    hints.push(
+      "[HINT] Sky blocks restricted targets (such as Terminal or ChatGPT itself) for safety.",
+    );
+  }
+  return hints;
+}
+
 export function shouldRecordTouchedSurfaceApp({
   surfaceAppId,
   elicitations = [],
@@ -414,6 +1107,11 @@ class CodexAppServerSession {
     this.turnSeq = 0;
     this.turnActive = false;
     this.lastTurnEndedAt = null;
+    this.isolationMode = "unknown";
+    this.cuaReplConfigPath = null;
+    this.unexpectedModelEvents = 0;
+    this.cuaExtInstalled = false;
+    this.inFlightJsPromise = null;
   }
 
   enqueue(fn) {
@@ -435,37 +1133,140 @@ class CodexAppServerSession {
     return this.bootPromise;
   }
 
+  async waitForInFlightJs(maxWaitMs = 1200) {
+    const inflight = this.inFlightJsPromise;
+    if (!inflight) return;
+    await Promise.race([
+      inflight,
+      new Promise((r) => setTimeout(r, maxWaitMs)),
+    ]);
+  }
+
   async _start() {
     this.stopChild();
-    const disabledServers = readConfiguredMcpServerNames();
-    const args = [
-      "app-server",
-      "-c",
-      "thread_unload_delay_secs=0",
-      "-c",
-      "features.apps=false",
-    ];
-    for (const name of disabledServers) {
-      args.push("-c", `mcp_servers.${name}.enabled=false`);
+    this.cuaExtInstalled = false;
+    this.codexBin = resolveCodexBinary();
+
+    const officialCua =
+      process.env.CODEX_CU_USE_AMBIENT_HOME === "1" ? null : resolveOfficialCuaReplConfig();
+
+    let spawnCwd;
+    let spawnEnv;
+    let args;
+
+    if (officialCua) {
+      ensureDir(ISOLATED_CODEX_HOME, 0o700);
+      ensureDir(ISOLATED_WORK_DIR, 0o700);
+      fs.writeFileSync(path.join(ISOLATED_CODEX_HOME, "config.toml"), "", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+
+      if (process.env.CODEX_CU_VERIFY_SIGNATURES !== "0" && process.platform === "darwin") {
+        const replSig = verifyOpenAiSignature(officialCua.nodeReplPath);
+        if (!replSig.ok) {
+          throw new Error(
+            `Refusing unverified node_repl (${officialCua.nodeReplPath}): ${replSig.error || "invalid signature"}. Run 'codex-cu-bridge doctor' to inspect.`,
+          );
+        }
+        const nodePath = officialCua.server?.env?.NODE_REPL_NODE_PATH;
+        if (nodePath) {
+          const nodeSig = verifyOpenAiSignature(nodePath);
+          if (!nodeSig.ok) {
+            throw new Error(
+              `Refusing unverified node binary (${nodePath}): ${nodeSig.error || "invalid signature"}. Run 'codex-cu-bridge doctor' to inspect.`,
+            );
+          }
+        }
+      }
+
+      const disabledProvider =
+        '{ name = "Direct dispatch disabled", base_url = "http://127.0.0.1:9/v1", wire_api = "responses", request_max_retries = 0, stream_max_retries = 0, supports_websockets = false, requires_openai_auth = false }';
+      args = [
+        "-c",
+        'model_provider="direct_disabled"',
+        "-c",
+        'model="direct-disabled"',
+        "-c",
+        `model_providers.direct_disabled=${disabledProvider}`,
+        "-c",
+        "thread_unload_delay_secs=0",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        "features.memories=false",
+        "-c",
+        "features.shell_tool=false",
+        "-c",
+        "features.multi_agent=false",
+        "-c",
+        "analytics.enabled=false",
+        "-c",
+        'history.persistence="none"',
+        "-c",
+        "plugins={}",
+        "-c",
+        `mcp_servers=${toToml({ cua_repl: officialCua.server })}`,
+        "app-server",
+      ];
+      spawnCwd = ISOLATED_WORK_DIR;
+      spawnEnv = buildSanitizedEnv({ codexHome: ISOLATED_CODEX_HOME });
+      this.isolationMode = "isolated";
+      this.cuaReplConfigPath = officialCua.configPath;
+    } else {
+      const disabledServers = readConfiguredMcpServerNames();
+      args = [
+        "app-server",
+        "-c",
+        "thread_unload_delay_secs=0",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        "features.memories=false",
+        "-c",
+        'history.persistence="none"',
+      ];
+      for (const name of disabledServers) {
+        args.push("-c", `mcp_servers.${name}.enabled=false`);
+      }
+      spawnCwd = AMBIENT_CODEX_HOME;
+      spawnEnv = buildSanitizedEnv({ codexHome: AMBIENT_CODEX_HOME });
+      this.isolationMode = "ambient";
+      this.cuaReplConfigPath = null;
     }
 
     const proc = spawn(this.codexBin, args, {
-      cwd: CODEX_HOME,
+      cwd: spawnCwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, CODEX_HOME },
+      env: spawnEnv,
     });
     this.proc = proc;
     this.startedAt = new Date().toISOString();
     this.cuaReplStatus = "starting";
+    let stderrTail = "";
 
-    proc.stderr.on("data", () => {
-      // Drain stderr to prevent buffer backpressure
+    proc.stderr.on("data", (chunk) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
     });
 
     proc.on("exit", (code, signal) => {
       this.cuaReplStatus = "stopped";
       this.threadId = null;
-      const err = new Error(`codex app-server exited (code=${code}, signal=${signal})`);
+      const cleanedStderr = stderrTail
+        .replace(/\u001b\[[0-9;]*m/gu, "")
+        .trim()
+        .split("\n")
+        .slice(-6)
+        .join("\n")
+        .slice(-500);
+      const suffix = cleanedStderr ? `\n${cleanedStderr}` : "";
+      const err = new Error(`codex app-server exited (code=${code}, signal=${signal})${suffix}`);
       for (const { reject, timer } of this.pending.values()) {
         clearTimeout(timer);
         reject(err);
@@ -500,7 +1301,7 @@ class CodexAppServerSession {
       "thread/start",
       {
         ephemeral: true,
-        cwd: CODEX_HOME,
+        cwd: spawnCwd,
         approvalPolicy: {
           granular: {
             mcp_elicitations: true,
@@ -561,6 +1362,18 @@ class CodexAppServerSession {
       } else {
         entry.resolve(msg.result);
       }
+      return;
+    }
+
+    if (typeof msg.method === "string" && (msg.method.startsWith("turn/") || msg.method.startsWith("item/"))) {
+      this.unexpectedModelEvents += 1;
+      const err = new Error(`Zero-token tripwire triggered: unexpected model activity (${msg.method})`);
+      for (const { reject, timer } of this.pending.values()) {
+        clearTimeout(timer);
+        reject(err);
+      }
+      this.pending.clear();
+      this.stopChild();
       return;
     }
 
@@ -636,7 +1449,14 @@ class CodexAppServerSession {
     } catch {}
   }
 
-  async callJs({ code, title, includeDocs = false, saveImagesOnly = false, timeoutMs = 90000 }) {
+  async callJs({
+    code,
+    title,
+    includeDocs = false,
+    saveImagesOnly = false,
+    fullOutput = false,
+    timeoutMs = 120000,
+  }) {
     return this.enqueue(async () => {
       await this.ensureStarted();
       this.activeElicitations = [];
@@ -652,30 +1472,61 @@ class CodexAppServerSession {
         thread_id: this.threadId,
       });
       const t0 = Date.now();
-      const invokeOnce = () =>
-        this._request(
+      const effectiveTimeoutMs = Math.max(5000, Math.round(Number(timeoutMs) || 120000));
+      const invokeOnce = (scriptCode) => {
+        const req = this._request(
           "mcpServer/tool/call",
           {
             threadId: this.threadId,
             server: "cua_repl",
             tool: "js",
             arguments: {
-              code: String(code),
+              code: String(scriptCode),
               title: title ? String(title) : "Run Computer Use JS",
+              timeout_ms: effectiveTimeoutMs,
             },
             _meta: {
               "x-codex-turn-metadata": turnMeta,
             },
           },
-          timeoutMs,
+          effectiveTimeoutMs + 15000,
         );
+        const tracked = req.then(
+          () => undefined,
+          () => undefined,
+        );
+        this.inFlightJsPromise = tracked;
+        return req.finally(() => {
+          if (this.inFlightJsPromise === tracked) {
+            this.inFlightJsPromise = null;
+          }
+        });
+      };
 
-      let raw = await invokeOnce();
+      // Always prepend CUA_EXT_BOOTSTRAP (idempotent via ??=) so kernel/inactivity/js_reset never drops cuaExt.
+      let raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
       let retriedAfterInactivityReset = false;
-      if (isInactivityResetResponse(raw) && isSelfInitializingCode(code)) {
+      if (isInactivityResetResponse(raw)) {
+        this.cuaExtInstalled = false;
+        if (isSelfInitializingCode(code)) {
+          this.activeElicitations = [];
+          retriedAfterInactivityReset = true;
+          raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
+        }
+      } else if (
+        raw?.isError &&
+        /Sky Computer Use (?:native pipe|service) startup (?:request )?failed/iu.test(
+          JSON.stringify(raw?.content ?? []),
+        )
+      ) {
+        await sleepMs(1200);
         this.activeElicitations = [];
-        retriedAfterInactivityReset = true;
-        raw = await invokeOnce();
+        raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
+      }
+      if (raw?.isError && /kernel reset/iu.test(JSON.stringify(raw?.content ?? []))) {
+        this.cuaExtInstalled = false;
+      } else if (!raw?.isError && !isInactivityResetResponse(raw)) {
+        this.cuaExtInstalled = true;
       }
       const elapsedMs = Date.now() - t0;
       const elicitations = [...this.activeElicitations];
@@ -683,7 +1534,9 @@ class CodexAppServerSession {
 
       const content = [];
       const savedImages = [];
+      const spilledOutputs = [];
       let docsOmitted = false;
+      const inlineBudget = { usedBytes: 0, usedLines: 0 };
 
       for (const item of raw?.content ?? []) {
         if (item?.type === "text" && typeof item.text === "string") {
@@ -697,7 +1550,11 @@ class CodexAppServerSession {
               continue;
             }
           }
-          content.push({ type: "text", text: item.text });
+          const spilled = applyCumulativeTextSpill(item.text, inlineBudget, { fullOutput });
+          if (spilled.spilled) {
+            spilledOutputs.push({ path: spilled.path, bytes: spilled.bytes, lines: spilled.lines });
+          }
+          content.push({ type: "text", text: spilled.text });
         } else if (item?.type === "image" && typeof item.data === "string") {
           const saved = saveScreenshot(item.data, item.mimeType || "image/png");
           savedImages.push({ path: saved.fullPath, bytes: saved.bytes, mimeType: item.mimeType || "image/png" });
@@ -744,6 +1601,14 @@ class CodexAppServerSession {
         });
       }
 
+      const runtimeHints = getRuntimeHints({
+        isError: Boolean(raw?.isError),
+        content,
+      });
+      if (runtimeHints.length > 0) {
+        content.push({ type: "text", text: runtimeHints.join("\n") });
+      }
+
       const toolSurface = raw?._meta?.["codex/toolSurface"] ?? null;
       const rawSurfaceAppId = toolSurface?.app?.appId;
       const surfaceAppId = typeof rawSurfaceAppId === "string" ? rawSurfaceAppId.trim() : "";
@@ -786,6 +1651,7 @@ class CodexAppServerSession {
           docsOmitted,
           retriedAfterInactivityReset,
           savedImages,
+          spilledOutputs,
           elicitations,
         },
       };
@@ -793,6 +1659,7 @@ class CodexAppServerSession {
   }
 
   async endTurn(reason = "Stop") {
+    await this.waitForInFlightJs(1200);
     return this.enqueue(async () => {
       if (!this.isAlive() || !this.turnActive) {
         this.turnActive = false;
@@ -821,7 +1688,7 @@ class CodexAppServerSession {
       } catch (err) {
         error = err?.message || String(err);
       }
-      const skyNotify = await runSkyTurnEndedNotify({ threadId, turnId, waitMs: 1200 });
+      const skyNotify = await runSkyTurnEndedNotify({ threadId, turnId, waitMs: 800 });
       const touchedApps = [...this.touchedApps.values()];
       this.turnActive = false;
       this.lastTurnEndedAt = new Date().toISOString();
@@ -841,6 +1708,7 @@ class CodexAppServerSession {
   async resetJs() {
     return this.enqueue(async () => {
       await this.ensureStarted();
+      this.cuaExtInstalled = false;
       const raw = await this._request(
         "mcpServer/tool/call",
         {
@@ -865,6 +1733,10 @@ class CodexAppServerSession {
       codexBin: this.codexBin,
       codexPid: this.proc?.pid ?? null,
       alive: this.isAlive(),
+      isolationMode: this.isolationMode,
+      cuaReplConfigPath: this.cuaReplConfigPath,
+      unexpectedModelEvents: this.unexpectedModelEvents,
+      cuaExtInstalled: this.cuaExtInstalled,
       threadId: this.threadId,
       cuaReplStatus: this.cuaReplStatus,
       turnActive: this.turnActive,
@@ -897,6 +1769,7 @@ class CodexAppServerSession {
     }
     this.threadId = null;
     this.cuaReplStatus = "stopped";
+    this.cuaExtInstalled = false;
   }
 }
 
@@ -1049,7 +1922,7 @@ function runDaemon() {
 
 // ---------- Daemon Client Helper ----------
 
-function sendToDaemonRaw(payload, timeoutMs = 95000) {
+function sendToDaemonRaw(payload, timeoutMs = 145000) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(SOCKET_PATH);
     let buf = "";
@@ -1090,7 +1963,7 @@ function sendToDaemonRaw(payload, timeoutMs = 95000) {
   });
 }
 
-async function ensureDaemonAndCall(payload, timeoutMs = 95000) {
+async function ensureDaemonAndCall(payload, timeoutMs = 145000) {
   try {
     return await sendToDaemonRaw(payload, timeoutMs);
   } catch (err) {
@@ -1176,10 +2049,29 @@ function ensureMenuInspectorBin() {
   throw new Error(`Missing sky-menu-inspector binary and source at ${INSPECTOR_SRC_PATH}`);
 }
 
-function runMenuInspector(args) {
+function runMenuInspector(args, timeoutMs = 15000) {
   const bin = ensureMenuInspectorBin();
-  const out = execFileSync(bin, args, { encoding: "utf8", timeout: 15000 });
+  const out = execFileSync(bin, args, { encoding: "utf8", timeout: timeoutMs });
   return JSON.parse(out.trim());
+}
+
+function requireDeviceOwnerAuth(reason) {
+  if (process.platform !== "darwin") {
+    throw new Error("Touch ID / device owner authentication is only supported on macOS.");
+  }
+  const bin = ensureMenuInspectorBin();
+  const res = spawnSync(bin, ["auth", reason], { encoding: "utf8", timeout: 120000 });
+  let parsed = null;
+  try {
+    parsed = JSON.parse((res.stdout || "").trim() || "{}");
+  } catch {}
+  if (res.status === 0 && parsed?.ok === true) {
+    return true;
+  }
+  const detail =
+    parsed?.error ||
+    (res.stderr || res.stdout || res.error?.message || "Owner authentication cancelled or failed").trim();
+  throw new Error(`Owner authentication required: ${detail}`);
 }
 
 function cuaDriverCall(tool, argsObj) {
@@ -1316,6 +2208,15 @@ async function releaseComputerUse({ apps = [], all = false, touchedOnly = false,
   let icon = runMenuInspector(["icon"]);
   if (!icon?.found) {
     throw new Error("Could not locate OpenAI (com.openai.codex) menu bar icon.");
+  }
+
+  if (!isExecutableAvailable(resolveCuaDriverBin())) {
+    return {
+      ok: false,
+      reason: "cua_driver_not_installed",
+      hint: "Sky turn-ended Apple Event did not clear the session (common in hosts missing NSAppleEventsUsageDescription) and optional cua-driver UI fallback is not installed.",
+      ...(endRes ? { endResult: endRes } : {}),
+    };
   }
 
   ensureDir(CACHE_DIR);
@@ -1543,31 +2444,291 @@ async function releaseComputerUse({ apps = [], all = false, touchedOnly = false,
   };
 }
 
+// ---------- Diagnostics & Lifecycle Hooks ----------
+
+async function runDoctor() {
+  const platform = {
+    os: process.platform,
+    release: os.release(),
+    arch: process.arch,
+    nodeVersion: process.version,
+    ok: process.platform === "darwin",
+  };
+
+  const chatGptApps = discoverChatGptApps().map((appPath) => ({
+    path: appPath,
+    version: readPlistValue(appPath, "CFBundleShortVersionString"),
+  }));
+
+  const codexPath = resolveCodexBinary();
+  const codexExists = isExecutableAvailable(codexPath);
+  let codexVersion = null;
+  if (codexExists) {
+    try {
+      const v = spawnSync(codexPath, ["--version"], { encoding: "utf8", timeout: 4000 });
+      if (v.status === 0) codexVersion = (v.stdout || "").trim() || null;
+    } catch {}
+  }
+  const codexSignature = codexExists && codexPath.includes(path.sep) ? verifyOpenAiSignature(codexPath) : null;
+
+  const cuaCfg = resolveOfficialCuaReplConfig();
+  const nodeReplSig = cuaCfg?.nodeReplPath ? verifyOpenAiSignature(cuaCfg.nodeReplPath) : null;
+  const nodeBinPath = cuaCfg?.server?.env?.NODE_REPL_NODE_PATH || null;
+  const nodeBinSig = nodeBinPath ? verifyOpenAiSignature(nodeBinPath) : null;
+
+  const skyAppPath =
+    cuaCfg?.server?.env?.SKY_CUA_SERVICE_PATH ||
+    path.join(AMBIENT_CODEX_HOME, "computer-use", "Codex Computer Use.app");
+  const skyServiceBinPath = path.join(skyAppPath, "Contents", "MacOS", "SkyComputerUseService");
+  const skyExists = fs.existsSync(skyServiceBinPath);
+  const skySig = skyExists ? verifyOpenAiSignature(skyServiceBinPath) : null;
+  let skyRunning = false;
+  if (process.platform === "darwin") {
+    try {
+      skyRunning =
+        spawnSync("/usr/bin/pgrep", ["-f", "MacOS/SkyComputerUseService"], {
+          encoding: "utf8",
+          timeout: 2000,
+        }).status === 0;
+    } catch {}
+  }
+  const skySocketPath = path.join(
+    HOME,
+    "Library",
+    "Group Containers",
+    "2DC432GLL2.com.openai.sky.CUAService",
+    "IPC",
+    "computeruse.sock",
+  );
+  const skySocketExists = fs.existsSync(skySocketPath);
+
+  const skyCmd = resolveSkyTurnEndedCommand();
+  const skyClientExists = Boolean(skyCmd && fs.existsSync(skyCmd.bin));
+  const swiftcAvailable = process.platform === "darwin" ? isExecutableAvailable("swiftc") : false;
+  const menuInspectorSrcExists = fs.existsSync(INSPECTOR_SRC_PATH);
+  let menuInspectorFresh = false;
+  try {
+    fs.accessSync(INSPECTOR_BIN_PATH, fs.constants.X_OK);
+    menuInspectorFresh =
+      !menuInspectorSrcExists ||
+      fs.statSync(INSPECTOR_BIN_PATH).mtimeMs >= fs.statSync(INSPECTOR_SRC_PATH).mtimeMs;
+  } catch {}
+  const cuaDriverPath = resolveCuaDriverBin();
+  const cuaDriverAvailable = isExecutableAvailable(cuaDriverPath);
+
+  const policy = loadAllowlist();
+  let daemon = { running: false };
+  try {
+    const st = await sendToDaemonRaw({ op: "status", ensure: false }, 1500);
+    daemon = { running: true, ...st };
+  } catch {}
+
+  const recommendations = [];
+  if (!platform.ok) recommendations.push("codex-cu-bridge requires macOS (darwin).");
+  if (!codexExists) {
+    recommendations.push("Install Codex CLI (`codex`) or the ChatGPT macOS desktop app.");
+  }
+  if (!cuaCfg) {
+    recommendations.push(
+      "Unified Computer Use .mcp.json not found; daemon falls back to ambient CODEX_HOME. Open ChatGPT macOS once with Computer Use enabled to unlock isolated mode.",
+    );
+  }
+  if (nodeReplSig && !nodeReplSig.ok) {
+    recommendations.push(`node_repl signature verification failed: ${nodeReplSig.error}`);
+  }
+  if (nodeBinSig && !nodeBinSig.ok) {
+    recommendations.push(`cua_node Node binary signature verification failed: ${nodeBinSig.error}`);
+  }
+  if (!skyExists) {
+    recommendations.push("Codex Computer Use.app not found; enable Computer Use once inside ChatGPT/Codex desktop.");
+  } else if (skySig && !skySig.ok) {
+    recommendations.push(`SkyComputerUseService signature verification failed: ${skySig.error}`);
+  }
+  if (daemon.running && daemon.version !== VERSION) {
+    recommendations.push(
+      `Running daemon version (${daemon.version}) differs from CLI (${VERSION}); run 'codex-cu-bridge stop' to restart it.`,
+    );
+  }
+  if (!menuInspectorFresh && swiftcAvailable) {
+    recommendations.push("Native menu/Touch ID helper needs compilation; run './install.sh' or 'codex-cu-bridge release --dry-run'.");
+  }
+  if (!cuaDriverAvailable) {
+    recommendations.push("Optional cua-driver not detected (only needed for UI fallback in hosts without NSAppleEventsUsageDescription).");
+  }
+
+  const healthy = Boolean(
+    platform.ok &&
+      codexExists &&
+      skyExists &&
+      (!cuaCfg || (nodeReplSig?.ok !== false && nodeBinSig?.ok !== false)) &&
+      skySig?.ok !== false,
+  );
+
+  return {
+    version: VERSION,
+    healthy,
+    platform,
+    chatGptApps,
+    codexCli: {
+      path: codexPath,
+      exists: codexExists,
+      version: codexVersion,
+      signature: codexSignature,
+    },
+    officialCuaRepl: {
+      found: Boolean(cuaCfg),
+      configPath: cuaCfg?.configPath || null,
+      nodeReplPath: cuaCfg?.nodeReplPath || null,
+      signature: nodeReplSig,
+      nodeSignature: nodeBinSig,
+      isolationReady: Boolean(cuaCfg),
+    },
+    skyService: {
+      appPath: skyAppPath,
+      serviceBinPath: skyServiceBinPath,
+      exists: skyExists,
+      signature: skySig,
+      running: skyRunning,
+      socketPath: skySocketPath,
+      socketExists: skySocketExists,
+    },
+    cleanup: {
+      skyClientBin: skyCmd?.bin || DEFAULT_SKY_CLIENT_BIN,
+      skyClientExists,
+      swiftcAvailable,
+      menuInspectorBin: INSPECTOR_BIN_PATH,
+      menuInspectorFresh,
+      cuaDriverPath,
+      cuaDriverAvailable,
+    },
+    policy: {
+      path: ALLOWLIST_PATH,
+      mode: policy.mode,
+      requireOwnerAuth: policy.requireOwnerAuth,
+      allowedCount: policy.allowedApps.length,
+      deniedCount: policy.deniedApps.length,
+    },
+    daemon,
+    recommendations,
+  };
+}
+
+function formatDoctorHuman(report) {
+  const lines = [
+    `codex-cu-bridge v${report.version} doctor — ${report.healthy ? "HEALTHY" : "DEGRADED"}`,
+    `Platform:       ${report.platform.os} ${report.platform.arch} (Node ${report.platform.nodeVersion})`,
+    `ChatGPT Apps:   ${report.chatGptApps.length > 0 ? report.chatGptApps.map((a) => `${a.path} (${a.version || "unknown"})`).join(", ") : "none found"}`,
+    `Codex CLI:      ${report.codexCli.exists ? `${report.codexCli.path} (${report.codexCli.version || "unknown"})` : `missing (${report.codexCli.path})`}`,
+    `cua_repl:       ${report.officialCuaRepl.found ? `${report.officialCuaRepl.configPath} [isolated ready, sig=${report.officialCuaRepl.signature?.ok ? "ok" : "fail"}]` : "not found (ambient fallback)"}`,
+    `Sky Service:    ${report.skyService.exists ? `present [sig=${report.skyService.signature?.ok ? "ok" : "fail"}, running=${report.skyService.running}, sock=${report.skyService.socketExists}]` : `missing (${report.skyService.serviceBinPath})`}`,
+    `Cleanup:        SkyClient=${report.cleanup.skyClientExists}, inspector=${report.cleanup.menuInspectorFresh}, cua-driver=${report.cleanup.cuaDriverAvailable}`,
+    `Allowlist:      mode=${report.policy.mode}, requireOwnerAuth=${report.policy.requireOwnerAuth}, allowed=${report.policy.allowedCount}, denied=${report.policy.deniedCount}`,
+    `Daemon:         ${report.daemon.running ? `running (pid=${report.daemon.daemonPid}, mode=${report.daemon.isolationMode || "unknown"}, alive=${report.daemon.alive})` : "stopped"}`,
+  ];
+  if (report.recommendations.length > 0) {
+    lines.push("Recommendations:");
+    for (const r of report.recommendations) {
+      lines.push(`  - ${r}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+async function readStdinWithTimeout(timeoutMs = 250) {
+  if (process.stdin.isTTY) return "";
+  return new Promise((resolve) => {
+    const chunks = [];
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.removeListener("data", onData);
+      process.stdin.removeListener("end", onEnd);
+      process.stdin.removeListener("error", onEnd);
+      try {
+        process.stdin.pause();
+      } catch {}
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+    const onData = (c) => chunks.push(c);
+    const onEnd = () => finish();
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref();
+    process.stdin.on("data", onData);
+    process.stdin.on("end", onEnd);
+    process.stdin.on("error", onEnd);
+    process.stdin.resume();
+  });
+}
+
+async function handleHookCommand(sub = "stop") {
+  const raw = await readStdinWithTimeout(250);
+  let payload = {};
+  if (raw.trim()) {
+    try {
+      payload = JSON.parse(raw);
+    } catch {}
+  }
+  if ((sub || "stop") === "stop" && fs.existsSync(SOCKET_PATH)) {
+    const term = String(payload?.terminationReason || payload?.hook_event_name || "");
+    const reason = /USER_CANCELED|Interrupt/iu.test(term) ? "Interrupt" : "Stop";
+    try {
+      const res = await sendToDaemonRaw({ op: "end", reason }, 1800);
+      if (res?.threadId && !res?.skyNotify?.ok) {
+        await runSkyTurnEndedNotify({
+          threadId: res.threadId,
+          turnId: res.turnId,
+          waitMs: 900,
+        });
+      }
+    } catch {}
+  }
+  process.stdout.write("{}\n");
+}
+
 // ---------- Stdio MCP Server ----------
+
+export function resolveMcpJsParams(args = {}) {
+  return {
+    code: args.code,
+    title: args.title,
+    includeDocs: Boolean(args.include_docs),
+    saveImagesOnly: args.save_images_only !== false,
+    fullOutput: Boolean(args.full_output),
+    timeoutMs: Number(args.timeout_ms || 120000),
+  };
+}
 
 const MCP_INSTRUCTIONS = `codex-cu: Bridge to macOS Codex Sky Computer Use (cua_repl) via codex app-server (zero Codex LLM tokens).
 
 Workflow (minimize round trips — batch multiple actions into ONE \`js\` call!):
 1. Discover running apps: \`const apps = await cua.listApps({emit:false}); nodeRepl.write(JSON.stringify(apps.filter(a=>a.isRunning).map(a=>({name:a.displayName,id:a.id}))));\`
 2. Bind an app (persists across calls): \`var app = await cua.getApp("Finder");\` (accepts display name or bundle ID; automatically emits initial AX tree).
-3. Batch actions + observation in ONE \`js\` call:
+3. Built-in helpers on \`globalThis.cuaExt\`:
+   - \`cuaExt.queryAX(ax, "Save|Cancel")\` filters large AX trees in JS while preserving parent hierarchy and original element indices.
+   - \`cuaExt.findIndex(ax, "ID: OKButton")\` returns the integer index or \`null\`.
+   - \`await cuaExt.waitFor(app, "ID: PathTextField", { timeoutMs: 2500, intervalMs: 150 })\` polls every 150 ms for async sheet/window controls and returns \`{ found, index, ax }\` immediately on match.
+   - \`await cuaExt.typeSafe(app, "混合文本\\nNext\\t🚀")\` sends ASCII via \`typeText\`, non-ASCII via \`paste\`, and \`\\n\`/\`\\t\` via \`pressKey\`.
+4. Batch actions + observation in ONE \`js\` call:
    - \`await app.click(idxOrXY)\`, \`await app.setValue(idx, val)\`, \`await app.typeText(txt)\`, \`await app.paste(txt)\`, \`await app.pressKey("Return"|"super+c")\`, \`await app.scroll(idxOrXY, "down", 1)\`, \`await app.performSecondaryAction(idx, action)\`
-   - End with \`await app.getAXState()\` (diffed AX tree) or \`await app.getScreenshot()\` (only when visuals are needed; pass \`save_images_only: true\` if you only need a file path).
-4. Use \`var\` (not \`let\`/\`const\`) for bindings you want to reuse across calls, or \`globalThis.app = ...\`.
-5. Apps not in ~/.config/codex-cu-bridge/allowlist.json are cancelled with [APPROVAL_REQUIRED]; ask the user before adding them via CLI \`codex-cu-bridge allow add "<bundleId>"\`.
-6. When finished with desktop actions, call \`end_turn\` (or CLI \`codex-cu-bridge end\`) to immediately dismiss the active Computer Use overlay/status in Codex.`;
+   - \`getAXState()\` and \`getScreenshot()\` already include internal UI settle waits: do NOT add blind \`setTimeout\` sleeps after ordinary clicks; use \`cuaExt.waitFor\` or \`cuaExt.wait(350)\` only for AppKit document/sheet transitions.
+   - End with \`await app.getAXState()\` (diffed AX tree) or \`await app.getScreenshot()\` (saves PNG/JPG to disk by default via \`save_images_only: true\`; pass \`save_images_only: false\` only when inline base64 images are explicitly needed).
+5. Use \`var\` (not \`let\`/\`const\`) for bindings you want to reuse across calls, or \`globalThis.app = ...\`.
+6. Apps not in ~/.config/codex-cu-bridge/allowlist.json are cancelled with [APPROVAL_REQUIRED]; ask the user before adding them via CLI \`codex-cu-bridge allow add "<bundleId>"\`.
+7. When finished with desktop actions, call \`end_turn\` (or CLI \`codex-cu-bridge end\`) to immediately dismiss the active Computer Use overlay/status in Codex.`;
 
 const MCP_TOOLS = [
   {
     name: "js",
     description:
-      "Execute JavaScript in the persistent Codex Sky Computer Use runtime (cua_repl). Batch discovery, multiple UI actions, loops, and final getAXState() into ONE call. State persists across calls (use `var` or `globalThis`).",
+      "Execute JavaScript in the persistent Codex Sky Computer Use runtime (cua_repl). Batch discovery, multiple UI actions, loops, and final getAXState() into ONE call. `globalThis.cuaExt` provides `queryAX`, `findIndex`, `typeSafe`, `wait`, and `waitFor`. Screenshots save to disk by default (`save_images_only: true`). State persists across calls (use `var` or `globalThis`).",
     inputSchema: {
       type: "object",
       properties: {
         code: {
           type: "string",
-          description: "JavaScript snippet using `cua`, bound `app` objects, `nodeRepl.write(...)`, and `await nodeRepl.emitImage(...)`.",
+          description: "JavaScript snippet using `cua`, `cuaExt`, bound `app` objects, `nodeRepl.write(...)`, and `await nodeRepl.emitImage(...)`.",
         },
         title: {
           type: "string",
@@ -1579,11 +2740,15 @@ const MCP_TOOLS = [
         },
         save_images_only: {
           type: "boolean",
-          description: "Save emitted screenshots to disk and return file paths instead of inline base64 images (default false).",
+          description: "Save emitted screenshots to disk and return file paths instead of inline base64 images (default true to keep LLM context compact; pass false only when inline base64 image output is explicitly needed).",
+        },
+        full_output: {
+          type: "boolean",
+          description: "Disable automatic >32KB/800-line text spill-to-disk truncation (default false).",
         },
         timeout_ms: {
           type: "integer",
-          description: "Execution timeout in ms (default 90000).",
+          description: "Execution timeout in ms (default 120000).",
         },
       },
       required: ["code"],
@@ -1657,6 +2822,16 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "doctor",
+    description:
+      "Run environment diagnostics (ChatGPT discovery, Codex CLI, OpenAI codesign Team ID verification, Sky service, cleanup helpers, and allowlist policy).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
 ];
 
 function runMcpServer() {
@@ -1702,21 +2877,16 @@ function runMcpServer() {
         const name = params?.name;
         const args = params?.arguments || {};
         if (name === "js") {
-          if (typeof args.code !== "string" || !args.code.trim()) {
+          const jsParams = resolveMcpJsParams(args);
+          if (typeof jsParams.code !== "string" || !jsParams.code.trim()) {
             throw new Error("Missing required string parameter `code`.");
           }
           const res = await ensureDaemonAndCall(
             {
               op: "js",
-              params: {
-                code: args.code,
-                title: args.title,
-                includeDocs: Boolean(args.include_docs),
-                saveImagesOnly: Boolean(args.save_images_only),
-                timeoutMs: Number(args.timeout_ms || 90000),
-              },
+              params: jsParams,
             },
-            Number(args.timeout_ms || 90000) + 10000,
+            Math.max(5000, jsParams.timeoutMs) + 25000,
           );
           reply({
             jsonrpc: "2.0",
@@ -1730,11 +2900,11 @@ function runMcpServer() {
           let res;
           try {
             res = await sendToDaemonRaw({ op: "end", reason: "Stop" }, 8000);
-            if (res?.threadId && !res?.skyNotify?.ok) {
+            if (res?.threadId && !res?.skyNotify?.ok && !res?.skyNotify?.pending) {
               res.callerSkyNotify = await runSkyTurnEndedNotify({
                 threadId: res.threadId,
                 turnId: res.turnId,
-                waitMs: 1200,
+                waitMs: 500,
               });
             }
           } catch {
@@ -1793,6 +2963,15 @@ function runMcpServer() {
               content: [{ type: "text", text: JSON.stringify(st, null, 2) }],
             },
           });
+        } else if (name === "doctor") {
+          const report = await runDoctor();
+          reply({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(report, null, 2) }],
+            },
+          });
         } else {
           reply({
             jsonrpc: "2.0",
@@ -1834,6 +3013,7 @@ Usage:
     --file <path>                           Read JS code from file
     --title <text>                          Short description for this run
     --include-docs                          Include full 19KB cua_repl docs on first call
+    --full-output                           Disable >32KB/800-line text spill-to-disk truncation
     --json                                  Emit raw JSON result including timing metadata
   codex-cu-bridge end                       Notify cua_repl + SkyComputerUseClient turn-ended
   codex-cu-bridge release [app...]          Dismiss macOS CU pink dot & Software Cursor (uses cua-driver UI fallback when needed)
@@ -1843,13 +3023,17 @@ Usage:
     --force-ui                              Skip Sky notify short-circuit and verify/release via OpenAI menu bar
   codex-cu-bridge reset                     Reset persistent JS bindings in cua_repl
   codex-cu-bridge status [--start]          Show daemon, codex app-server, and allowlist status
+  codex-cu-bridge doctor [--json]           Verify ChatGPT, Codex CLI, OpenAI codesign, Sky service, and cleanup tools
   codex-cu-bridge docs                      Print cached cua_repl API documentation
+  codex-cu-bridge hook [stop]               Host Stop hook handler (ends active CU turn silently and prints {})
   codex-cu-bridge allow list                Show current App allowlist policy
-  codex-cu-bridge allow add <app>           Allow an App (bundle ID, display name, or glob like com.t3tools.*)
+  codex-cu-bridge allow add <app> [--auth]  Allow an App (bundle ID, display name, or glob like com.t3tools.*)
   codex-cu-bridge allow remove <app>        Remove an App from allowedApps
   codex-cu-bridge allow deny <app>          Add an App to deniedApps (always blocked)
   codex-cu-bridge allow undeny <app>        Remove an App from deniedApps
   codex-cu-bridge allow mode <mode>         Set mode: allowlist | ask | allow-all
+  codex-cu-bridge allow auth [status|on|off]
+                                            Inspect or toggle Touch ID / password protection for allowlist edits
   codex-cu-bridge stop                      End CU turn and stop background bridge daemon`);
 }
 
@@ -1874,15 +3058,58 @@ async function runCli(argv) {
     runMcpServer();
     return;
   }
+  if (cmd === "doctor") {
+    const asJson = rest.includes("--json");
+    const report = await runDoctor();
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorHuman(report));
+    }
+    return;
+  }
+  if (cmd === "hook") {
+    await handleHookCommand(rest[0] || "stop");
+    return;
+  }
 
   if (cmd === "allow") {
-    const [sub, value] = rest;
+    const forceAuth = rest.includes("--auth");
+    const args = rest.filter((a) => a !== "--auth");
+    const [sub, value] = args;
     const policy = loadAllowlist();
     if (!sub || sub === "list") {
       console.log(JSON.stringify({ path: ALLOWLIST_PATH, ...policy }, null, 2));
       return;
     }
+    if (sub === "auth") {
+      const action = (value || "status").toLowerCase();
+      if (action === "status") {
+        console.log(JSON.stringify({ requireOwnerAuth: policy.requireOwnerAuth, allowlistPath: ALLOWLIST_PATH }, null, 2));
+        return;
+      }
+      if (action === "on" || action === "off") {
+        const enable = action === "on";
+        requireDeviceOwnerAuth(
+          `${enable ? "Enable" : "Disable"} Touch ID protection for codex-cu-bridge allowlist`,
+        );
+        policy.requireOwnerAuth = enable;
+        saveAllowlist(policy);
+        console.log(`Set requireOwnerAuth=${enable} (${ALLOWLIST_PATH})`);
+        return;
+      }
+      console.error("Invalid allow auth subcommand. Use: status | on | off");
+      process.exit(1);
+    }
+
+    const maybeRequireAuth = (actionDesc) => {
+      if (policy.requireOwnerAuth || forceAuth) {
+        requireDeviceOwnerAuth(actionDesc);
+      }
+    };
+
     if (sub === "add" && value) {
+      maybeRequireAuth(`Allow "${value}" in codex-cu-bridge Computer Use allowlist`);
       if (!policy.allowedApps.includes(value)) policy.allowedApps.push(value);
       policy.deniedApps = policy.deniedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
@@ -1890,12 +3117,14 @@ async function runCli(argv) {
       return;
     }
     if (sub === "remove" && value) {
+      maybeRequireAuth(`Remove "${value}" from codex-cu-bridge Computer Use allowlist`);
       policy.allowedApps = policy.allowedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
       console.log(`Removed "${value}" from allowedApps (${ALLOWLIST_PATH})`);
       return;
     }
     if (sub === "deny" && value) {
+      maybeRequireAuth(`Deny "${value}" in codex-cu-bridge Computer Use allowlist`);
       if (!policy.deniedApps.includes(value)) policy.deniedApps.push(value);
       policy.allowedApps = policy.allowedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
@@ -1903,12 +3132,14 @@ async function runCli(argv) {
       return;
     }
     if (sub === "undeny" && value) {
+      maybeRequireAuth(`Undeny "${value}" in codex-cu-bridge Computer Use allowlist`);
       policy.deniedApps = policy.deniedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
       console.log(`Removed "${value}" from deniedApps (${ALLOWLIST_PATH})`);
       return;
     }
     if (sub === "mode" && ["allowlist", "ask", "allow-all"].includes(value)) {
+      maybeRequireAuth(`Set codex-cu-bridge allowlist mode to "${value}"`);
       policy.mode = value;
       saveAllowlist(policy);
       console.log(`Set allowlist mode to "${value}" (${ALLOWLIST_PATH})`);
@@ -2025,8 +3256,9 @@ async function runCli(argv) {
     let code = null;
     let title = undefined;
     let includeDocs = false;
+    let fullOutput = false;
     let asJson = false;
-    let timeoutMs = 90000;
+    let timeoutMs = 120000;
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       if (a === "--file" && rest[i + 1]) {
@@ -2035,6 +3267,8 @@ async function runCli(argv) {
         title = rest[++i];
       } else if (a === "--include-docs") {
         includeDocs = true;
+      } else if (a === "--full-output") {
+        fullOutput = true;
       } else if (a === "--json") {
         asJson = true;
       } else if (a === "--timeout-ms" && rest[i + 1]) {
@@ -2056,9 +3290,9 @@ async function runCli(argv) {
     const res = await ensureDaemonAndCall(
       {
         op: "js",
-        params: { code, title, includeDocs, saveImagesOnly: true, timeoutMs },
+        params: { code, title, includeDocs, saveImagesOnly: true, fullOutput, timeoutMs },
       },
-      timeoutMs + 10000,
+      Math.max(5000, Number(timeoutMs) || 120000) + 25000,
     );
     if (asJson) {
       console.log(JSON.stringify(res, null, 2));

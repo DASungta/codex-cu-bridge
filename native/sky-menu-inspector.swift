@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import LocalAuthentication
 import Vision
 
 func emitJSON(_ value: Any) {
@@ -161,13 +162,61 @@ func cmdOCR(args: [String]) {
     emitJSON(["width": imgW, "height": imgH, "items": items])
 }
 
+func cmdAuth(args: [String]) {
+    let reason = args.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let authReason = (reason?.isEmpty == false)
+        ? reason!
+        : "Modify codex-cu-bridge Computer Use allowlist policy"
+
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+          (session[kCGSessionOnConsoleKey as String] as? Bool) == true || (session["kCGSSessionOnConsoleKey"] as? Int) == 1 else {
+        emitJSON(["ok": false, "unavailable": true, "error": "No active macOS graphical console session"])
+        exit(2)
+    }
+
+    let context = LAContext()
+    var authError: NSError?
+    guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+        emitJSON([
+            "ok": false,
+            "unavailable": true,
+            "error": authError?.localizedDescription ?? "Owner authentication unavailable",
+        ])
+        exit(2)
+    }
+
+    let semaphore = DispatchSemaphore(value: 0)
+    var successResult = false
+    var evalErrorMessage: String?
+
+    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: authReason) { success, evalError in
+        successResult = success
+        evalErrorMessage = evalError?.localizedDescription
+        semaphore.signal()
+    }
+    semaphore.wait()
+
+    if successResult {
+        emitJSON(["ok": true])
+        exit(0)
+    } else {
+        emitJSON([
+            "ok": false,
+            "error": evalErrorMessage ?? "Authentication cancelled or failed",
+        ])
+        exit(1)
+    }
+}
+
 let args = Array(CommandLine.arguments.dropFirst())
 switch args.first {
 case "icon":
     cmdIcon()
 case "ocr":
     cmdOCR(args: Array(args.dropFirst()))
+case "auth":
+    cmdAuth(args: Array(args.dropFirst()))
 default:
-    emitJSON(["error": "Usage: sky-menu-inspector <icon | ocr <png> [x y w h]>"])
+    emitJSON(["error": "Usage: sky-menu-inspector <icon | ocr <png> [x y w h] | auth [reason]>"])
     exit(1)
 }

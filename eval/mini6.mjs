@@ -76,7 +76,7 @@ function parseArgs(argv) {
   return { cmd, opts };
 }
 
-function runBridge(bridgeArgs, { input = undefined, bridgeBin = null, timeoutMs = 90000 } = {}) {
+function runBridge(bridgeArgs, { input = undefined, bridgeBin = null, timeoutMs = 120000 } = {}) {
   const cmd = bridgeBin ? bridgeBin : process.execPath;
   const fullArgs = bridgeBin ? bridgeArgs : [DEFAULT_BRIDGE_SCRIPT, ...bridgeArgs];
   const t0 = performance.now();
@@ -100,7 +100,7 @@ function runBridgeJs(title, code, opts = {}) {
   return runBridge(["js", "--title", title, "-"], {
     input: code,
     bridgeBin: opts.bridgeBin,
-    timeoutMs: opts.timeoutMs ?? 90000,
+    timeoutMs: opts.timeoutMs ?? 120000,
   });
 }
 
@@ -395,6 +395,8 @@ function gradeT5(sandboxDir) {
 // --- Built-in Reference Automated Runners (for regression testing codex-cu-bridge) ---
 
 function runT1(opts) {
+  execFileSync("open", ["-a", "Calculator"]);
+  sleepSync(1000);
   const r1 = runBridgeJs(
     "Mini6 T1: Calculator Basic & Scientific Radians",
     `
@@ -418,8 +420,8 @@ await wait(250);
 let ax = await globalThis.calc.getAXState({ emit: false, disableDiffing: true });
 
 // Stage A: 3 - 5 * 2 = -7
-let ac = findId(ax, "AllClear") ?? findId(ax, "Delete");
-if (ac != null) await globalThis.calc.click(ac);
+await globalThis.calc.pressKey("Escape");
+await globalThis.calc.pressKey("Escape");
 for (const id of ["Three", "Subtract", "Five", "Multiply", "Two", "Equals"]) {
   const idx = findId(ax, id);
   if (idx == null) throw new Error("Missing basic button: " + id);
@@ -432,8 +434,8 @@ let stageA = readDisplay(axAfterA);
 await globalThis.calc.pressKey("super+2");
 await wait(350);
 let sciAx = await globalThis.calc.getAXState({ emit: false, disableDiffing: true });
-let acSci = findId(sciAx, "AllClear") ?? findId(sciAx, "Delete");
-if (acSci != null) await globalThis.calc.click(acSci);
+await globalThis.calc.pressKey("Escape");
+await globalThis.calc.pressKey("Escape");
 let radIdx = findId(sciAx, "Radians");
 let switchedToRadians = false;
 if (radIdx != null) {
@@ -490,22 +492,27 @@ function buildTextEditSaveSnippet(targetDir, fileName) {
 // so use AX setValue() on PathTextField and saveAsNameTextField instead of click + Cmd+A + paste.
 try {
   await globalThis.te.pressKey("super+s");
-  await wait(550);
+  await wait(800);
   let saveAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
+  if (!saveAx.includes("ID: saveAsNameTextField")) {
+    await globalThis.te.pressKey("alt+shift+super+s");
+    await wait(800);
+    saveAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
+  }
   await globalThis.te.pressKey("shift+super+g");
-  await wait(500);
+  await wait(800);
   let goAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
   let pathIdx = findLine(goAx, (l) => l.includes("ID: PathTextField"));
   if (pathIdx == null) throw new Error("GoToWindow PathTextField not found");
   await globalThis.te.setValue(pathIdx, ${JSON.stringify(targetDir)});
   await wait(350);
   await globalThis.te.pressKey("Return");
-  await wait(650);
+  await wait(800);
 
   saveAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
   if (saveAx.includes("ID: GoToWindow")) {
     await globalThis.te.pressKey("Return");
-    await wait(650);
+    await wait(800);
     saveAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
   }
   let whereLine = saveAx.split("\\n").find((l) => l.includes("ID: where popup")) || "";
@@ -578,34 +585,34 @@ let cleaned = rawMd
 
 // Create a fresh document (Cmd+N) to avoid App Sandbox alert on Duplicate (Shift+Cmd+S)
 await globalThis.te.pressKey("super+n");
-await wait(450);
+await wait(800);
 let newAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
 if (/字体|粗体|斜体|Ruler|格式工具栏|Font/i.test(newAx)) {
   await globalThis.te.pressKey("shift+super+t");
-  await wait(350);
+  await wait(800);
   newAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
 }
 let tvIdx = findLine(newAx, (l) => l.includes("First Text View"));
 if (tvIdx != null) {
-  await globalThis.te.setValue(tvIdx, cleaned);
-} else {
-  await globalThis.te.paste(cleaned);
+  await globalThis.te.click(tvIdx);
 }
-await wait(250);
+await globalThis.te.paste(cleaned);
+await wait(800);
 
 ${buildTextEditSaveSnippet(t2Dir, "notes.txt")}
 
 // Close notes.txt and notes.md windows
-await globalThis.te.getAXState({ emit: false, disableDiffing: true });
 await globalThis.te.pressKey("super+w");
 await wait(300);
-await globalThis.te.getAXState({ emit: false, disableDiffing: true });
 await globalThis.te.pressKey("super+w");
 
 nodeRepl.write(JSON.stringify({ saved: true, cleanedLines: cleaned.trim().split("\\n").length }));
 `,
     opts,
   );
+  if (r.status !== 0) {
+    spawnSync("pkill", ["-9", "-x", "TextEdit"]);
+  }
   const graded = gradeT2(opts.sandbox);
   return {
     id: "t2",
@@ -684,7 +691,6 @@ for (const t of targets) {
   tagged.push({ file: t.name, sizeKB: t.sizeKB, redIdx });
 }
 
-await globalThis.finder.getAXState({ emit: false, disableDiffing: true });
 await globalThis.finder.pressKey("super+w");
 
 nodeRepl.write(JSON.stringify({ targets, tagged }));
@@ -738,7 +744,6 @@ await globalThis.preview.pressKey("super+r");
 await wait(450);
 await globalThis.preview.pressKey("super+s");
 await wait(550);
-await globalThis.preview.getAXState({ emit: false, disableDiffing: true });
 await globalThis.preview.pressKey("super+w");
 
 nodeRepl.write(JSON.stringify({
@@ -766,6 +771,8 @@ nodeRepl.write(JSON.stringify({
 
 function runT5(opts) {
   const t5Dir = path.join(opts.sandbox, "t5");
+  execFileSync("open", ["-a", "Calculator"]);
+  sleepSync(1000);
   const r = runBridgeJs(
     "Mini6 T5: Cross-App Calculator 160*9 -> TextEdit Save",
     `
@@ -791,8 +798,8 @@ globalThis.calc = await cua.getApp("com.apple.calculator");
 await globalThis.calc.pressKey("super+1");
 await wait(200);
 let cAx = await globalThis.calc.getAXState({ emit: false, disableDiffing: true });
-let ac = findCalcBtn(cAx, "AllClear") ?? findCalcBtn(cAx, "Delete");
-if (ac != null) await globalThis.calc.click(ac);
+await globalThis.calc.pressKey("Escape");
+await globalThis.calc.pressKey("Escape");
 for (const id of ["One", "Six", "Zero", "Multiply", "Nine", "Equals"]) {
   await globalThis.calc.click(findCalcBtn(cAx, id));
 }
@@ -803,54 +810,56 @@ let normalized = rawDisplay.replace(/,/g, "");
 globalThis.te = await cua.getApp("com.apple.TextEdit");
 await wait(300);
 let teAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
-let newBtn = findLine(teAx, (l) => l.includes("ID: NewDocumentButton"));
-if (newBtn != null) {
-  await globalThis.te.click(newBtn);
-  await wait(450);
-} else {
-  await globalThis.te.pressKey("super+n");
-  await wait(450);
+let cancelOpen = teAx.includes("ID: open-panel") ? findLine(teAx, (l) => l.includes("ID: CancelButton")) : null;
+if (cancelOpen != null) {
+  await globalThis.te.click(cancelOpen);
+  await wait(300);
 }
+await globalThis.te.pressKey("super+n");
+await wait(800);
 teAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
 if (!teAx.includes("First Text View")) {
-  // Fallback when TextEdit is running with zero windows: use menu bar File -> New
-  let fileMenu = findLine(teAx, (l) => /^\\t*\\d+\\s+(?:文件|File)\\s*$/i.test(l));
+  // Fallback when TextEdit is running with zero windows: use menu bar File -> New (ID: newDocument:)
+  let mbIdx = teAx.split("\\n").findIndex((l) => /^\\d+\\s+menu bar\\b/i.test(l.trim()));
+  let mbLines = mbIdx >= 0 ? teAx.split("\\n").slice(mbIdx) : teAx.split("\\n");
+  let fileLine = mbLines.find((l) => /^\\t+\\d+\\s+(?:文件|File)\\b/i.test(l));
+  let fileMenu = fileLine ? Number(fileLine.trim().split(/\\s+/)[0]) : null;
   if (fileMenu != null) {
     await globalThis.te.click(fileMenu);
     await wait(350);
     let mAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
-    let newItem = findLine(mAx, (l) => /^\\t*\\d+\\s+(?:新建|New)\\s*$/i.test(l));
+    let newItem = findLine(mAx, (l) => l.includes("ID: newDocument:") || /(?:菜单项|menu item).*(?:新建|New)\\b/i.test(l));
     if (newItem != null) {
       await globalThis.te.click(newItem);
-      await wait(500);
+      await wait(800);
       teAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
     }
   }
 }
 if (/字体|粗体|斜体|Ruler|格式工具栏|Font/i.test(teAx)) {
   await globalThis.te.pressKey("shift+super+t");
-  await wait(350);
+  await wait(800);
   teAx = await globalThis.te.getAXState({ emit: false, disableDiffing: true });
 }
 
 let content = "Expression: 160 * 9\\nRawDisplay: " + rawDisplay + "\\nResult: " + normalized + "\\n";
 let tvIdx = findLine(teAx, (l) => l.includes("First Text View"));
-if (tvIdx != null) {
-  await globalThis.te.setValue(tvIdx, content);
-} else {
-  await globalThis.te.paste(content);
-}
-await wait(250);
+if (tvIdx == null) throw new Error("First Text View not found in TextEdit");
+await globalThis.te.click(tvIdx);
+await globalThis.te.paste(content);
+await wait(800);
 
 ${buildTextEditSaveSnippet(t5Dir, "calc_result.txt")}
 
-await globalThis.te.getAXState({ emit: false, disableDiffing: true });
 await globalThis.te.pressKey("super+w");
 
 nodeRepl.write(JSON.stringify({ rawDisplay, normalized }));
 `,
     opts,
   );
+  if (r.status !== 0) {
+    spawnSync("pkill", ["-9", "-x", "TextEdit"]);
+  }
   const graded = gradeT5(opts.sandbox);
   return {
     id: "t5",

@@ -1,6 +1,6 @@
 {
   "name": "codex-cu-bridge",
-  "version": "0.4.1",
+  "version": "0.5.1",
   "description": "Lightweight zero-dependency CLI & MCP bridge to OpenAI Codex's native macOS Sky Computer Use engine (cua_repl) via codex app-server — zero Codex LLM tokens, local App allowlist, and macOS menu bar cleanup.",
   "type": "module",
   "license": "MIT",
