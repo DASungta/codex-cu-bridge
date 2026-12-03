@@ -357,6 +357,369 @@ function resolveCodexBinary() {
   return "codex";
 }
 
+function normalizeCodexHomeCandidate(rawPath, homeDir = HOME) {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/")) return path.join(homeDir, trimmed.slice(2));
+  return trimmed;
+}
+
+function setNestedTomlValue(root, pathParts, value) {
+  if (!Array.isArray(pathParts) || pathParts.length === 0) return;
+  let cur = root;
+  for (let i = 0; i < pathParts.length - 1; i++) {
+    const k = pathParts[i];
+    if (!cur[k] || typeof cur[k] !== "object" || Array.isArray(cur[k])) {
+      cur[k] = Object.create(null);
+    }
+    cur = cur[k];
+  }
+  const last = pathParts[pathParts.length - 1];
+  if (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    cur[last] &&
+    typeof cur[last] === "object" &&
+    !Array.isArray(cur[last])
+  ) {
+    Object.assign(cur[last], value);
+  } else {
+    cur[last] = value;
+  }
+}
+
+function parseTomlSubset(src) {
+  const text = String(src || "");
+  const len = text.length;
+  let i = 0;
+
+  const skipSpaces = () => {
+    while (i < len && (text[i] === " " || text[i] === "\t")) i += 1;
+  };
+  const skipLineRest = () => {
+    while (i < len && text[i] !== "\n") i += 1;
+    if (i < len && text[i] === "\n") i += 1;
+  };
+  const skipTrivia = () => {
+    while (i < len) {
+      const ch = text[i];
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        i += 1;
+      } else if (ch === "#") {
+        skipLineRest();
+      } else {
+        break;
+      }
+    }
+  };
+  const parseBasicString = (allowMultiline = true) => {
+    const multiline = allowMultiline && text.startsWith('"""', i);
+    i += multiline ? 3 : 1;
+    if (multiline) {
+      if (text[i] === "\r" && text[i + 1] === "\n") i += 2;
+      else if (text[i] === "\n") i += 1;
+    }
+    let out = "";
+    while (i < len) {
+      if (multiline && text.startsWith('"""', i)) {
+        // Handle up to 2 extra quotes before closing """
+        let q = 0;
+        while (text[i + 3 + q] === '"' && q < 2) q += 1;
+        out += '"'.repeat(q);
+        i += 3 + q;
+        return out;
+      }
+      const ch = text[i];
+      if (!multiline && ch === '"') {
+        i += 1;
+        return out;
+      }
+      if (!multiline && (ch === "\n" || ch === "\r")) {
+        return null;
+      }
+      if (ch === "\\") {
+        i += 1;
+        if (i >= len) return null;
+        const esc = text[i];
+        if (multiline && (esc === "\n" || esc === "\r" || esc === " " || esc === "\t")) {
+          while (i < len && (text[i] === " " || text[i] === "\t" || text[i] === "\r" || text[i] === "\n")) {
+            i += 1;
+          }
+          continue;
+        }
+        i += 1;
+        if (esc === '"') out += '"';
+        else if (esc === "\\") out += "\\";
+        else if (esc === "b") out += "\b";
+        else if (esc === "f") out += "\f";
+        else if (esc === "n") out += "\n";
+        else if (esc === "r") out += "\r";
+        else if (esc === "t") out += "\t";
+        else if (esc === "u") {
+          const hex = text.slice(i, i + 4);
+          if (/^[0-9a-fA-F]{4}$/u.test(hex)) {
+            out += String.fromCodePoint(parseInt(hex, 16));
+            i += 4;
+          }
+        } else if (esc === "U") {
+          const hex = text.slice(i, i + 8);
+          if (/^[0-9a-fA-F]{8}$/u.test(hex)) {
+            const cp = parseInt(hex, 16);
+            if (cp <= 0x10ffff) out += String.fromCodePoint(cp);
+            i += 8;
+          }
+        } else {
+          out += esc;
+        }
+      } else {
+        out += ch;
+        i += 1;
+      }
+    }
+    return null;
+  };
+  const parseLiteralString = (allowMultiline = true) => {
+    const multiline = allowMultiline && text.startsWith("'''", i);
+    i += multiline ? 3 : 1;
+    if (multiline) {
+      if (text[i] === "\r" && text[i + 1] === "\n") i += 2;
+      else if (text[i] === "\n") i += 1;
+    }
+    let out = "";
+    while (i < len) {
+      if (multiline && text.startsWith("'''", i)) {
+        let q = 0;
+        while (text[i + 3 + q] === "'" && q < 2) q += 1;
+        out += "'".repeat(q);
+        i += 3 + q;
+        return out;
+      }
+      const ch = text[i];
+      if (!multiline && ch === "'") {
+        i += 1;
+        return out;
+      }
+      if (!multiline && (ch === "\n" || ch === "\r")) {
+        return null;
+      }
+      out += ch;
+      i += 1;
+    }
+    return null;
+  };
+  const parseKeySegment = () => {
+    skipSpaces();
+    if (i >= len) return null;
+    if (text[i] === '"') return parseBasicString(false);
+    if (text[i] === "'") return parseLiteralString(false);
+    const start = i;
+    while (i < len && /[A-Za-z0-9_-]/u.test(text[i])) i += 1;
+    return i > start ? text.slice(start, i) : null;
+  };
+  const parseKeyPath = () => {
+    const parts = [];
+    const first = parseKeySegment();
+    if (first === null) return null;
+    parts.push(first);
+    for (;;) {
+      skipSpaces();
+      if (text[i] !== ".") break;
+      i += 1;
+      const next = parseKeySegment();
+      if (next === null) return null;
+      parts.push(next);
+    }
+    return parts;
+  };
+  const parseInlineTable = () => {
+    i += 1; // skip '{'
+    const obj = Object.create(null);
+    for (;;) {
+      skipTrivia();
+      if (i >= len) return obj;
+      if (text[i] === "}") {
+        i += 1;
+        return obj;
+      }
+      const keyPath = parseKeyPath();
+      if (!keyPath) {
+        while (i < len && text[i] !== "}" && text[i] !== ",") i += 1;
+        if (text[i] === ",") i += 1;
+        continue;
+      }
+      skipSpaces();
+      if (text[i] !== "=") {
+        while (i < len && text[i] !== "}" && text[i] !== ",") i += 1;
+        if (text[i] === ",") i += 1;
+        continue;
+      }
+      i += 1;
+      skipSpaces();
+      const val = parseValue();
+      setNestedTomlValue(obj, keyPath, val);
+      skipTrivia();
+      if (text[i] === ",") {
+        i += 1;
+        continue;
+      }
+      if (text[i] === "}") {
+        i += 1;
+        return obj;
+      }
+      while (i < len && text[i] !== "}" && text[i] !== ",") i += 1;
+      if (text[i] === ",") i += 1;
+    }
+  };
+  const parseArray = () => {
+    i += 1; // skip '['
+    const arr = [];
+    for (;;) {
+      skipTrivia();
+      if (i >= len) return arr;
+      if (text[i] === "]") {
+        i += 1;
+        return arr;
+      }
+      const val = parseValue();
+      arr.push(val);
+      skipTrivia();
+      if (text[i] === ",") {
+        i += 1;
+        continue;
+      }
+      if (text[i] === "]") {
+        i += 1;
+        return arr;
+      }
+      while (i < len && text[i] !== "]" && text[i] !== ",") i += 1;
+      if (text[i] === ",") i += 1;
+    }
+  };
+  const parseValue = () => {
+    skipSpaces();
+    if (i >= len) return null;
+    const ch = text[i];
+    if (ch === '"') return parseBasicString(true);
+    if (ch === "'") return parseLiteralString(true);
+    if (ch === "{") return parseInlineTable();
+    if (ch === "[") return parseArray();
+    const start = i;
+    while (i < len && !/[\r\n#,\]}]/u.test(text[i])) i += 1;
+    return text.slice(start, i).trim();
+  };
+
+  const root = Object.create(null);
+  const extractedCodexHomes = [];
+  const collectFromValue = (prefix, val) => {
+    const target = ["mcp_servers", "cua_repl", "env", "CODEX_HOME"];
+    if (prefix.length > target.length) return;
+    for (let k = 0; k < prefix.length; k++) {
+      if (prefix[k] !== target[k]) return;
+    }
+    let cur = val;
+    for (let k = prefix.length; k < target.length; k++) {
+      if (!cur || typeof cur !== "object" || Array.isArray(cur)) return;
+      cur = cur[target[k]];
+    }
+    if (typeof cur === "string") {
+      extractedCodexHomes.push(cur);
+    }
+  };
+
+  let currentTablePath = [];
+  while (i < len) {
+    skipTrivia();
+    if (i >= len) break;
+    if (text[i] === "[") {
+      const isArrayTable = text[i + 1] === "[";
+      i += isArrayTable ? 2 : 1;
+      const tablePath = parseKeyPath();
+      skipSpaces();
+      if (isArrayTable && text.startsWith("]]", i)) i += 2;
+      else if (!isArrayTable && text[i] === "]") i += 1;
+      else skipLineRest();
+      if (tablePath) currentTablePath = tablePath;
+      continue;
+    }
+    const keyPath = parseKeyPath();
+    if (!keyPath) {
+      skipLineRest();
+      continue;
+    }
+    skipSpaces();
+    if (text[i] !== "=") {
+      skipLineRest();
+      continue;
+    }
+    i += 1;
+    skipSpaces();
+    const val = parseValue();
+    const fullPath = [...currentTablePath, ...keyPath];
+    setNestedTomlValue(root, fullPath, val);
+    collectFromValue(fullPath, val);
+  }
+
+  return { root, extractedCodexHomes };
+}
+
+export function extractCuaReplCodexHomesFromConfig(
+  configTomlText,
+  fallbackCodexHome = AMBIENT_CODEX_HOME,
+  { homeDir = HOME } = {},
+) {
+  const found = [];
+  const add = (candidate) => {
+    const norm = normalizeCodexHomeCandidate(candidate, homeDir);
+    if (norm && !found.includes(norm)) found.push(norm);
+  };
+  const { root, extractedCodexHomes } = parseTomlSubset(configTomlText);
+  for (const h of extractedCodexHomes) add(h);
+  add(root?.mcp_servers?.cua_repl?.env?.CODEX_HOME);
+  add(fallbackCodexHome);
+  return found;
+}
+
+function readRawOfficialCuaReplEnvCodexHome(ambientCodexHome = AMBIENT_CODEX_HOME) {
+  const cacheBase = path.join(ambientCodexHome, "plugins", "cache", "openai-bundled", "unified-computer-use");
+  if (!fs.existsSync(cacheBase)) return [];
+  const homes = [];
+  try {
+    const dirs = fs
+      .readdirSync(cacheBase, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name);
+    for (const d of dirs) {
+      const cfgPath = path.join(cacheBase, d, ".mcp.json");
+      if (!fs.existsSync(cfgPath)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+        const candidate = parsed?.mcpServers?.cua_repl?.env?.CODEX_HOME;
+        const norm = normalizeCodexHomeCandidate(candidate);
+        if (norm && !homes.includes(norm)) homes.push(norm);
+      } catch {}
+    }
+  } catch {}
+  return homes;
+}
+
+export function resolveAmbientCuaReplCodexHomes(ambientCodexHome = AMBIENT_CODEX_HOME) {
+  let configText = "";
+  try {
+    configText = fs.readFileSync(path.join(ambientCodexHome, "config.toml"), "utf8");
+  } catch {}
+  const fromConfig = extractCuaReplCodexHomesFromConfig(configText, ambientCodexHome);
+  const fromPlugin = readRawOfficialCuaReplEnvCodexHome(ambientCodexHome);
+  const combined = [];
+  for (const h of [...fromConfig, ...fromPlugin, ambientCodexHome]) {
+    const norm = normalizeCodexHomeCandidate(h);
+    if (norm && !combined.includes(norm)) combined.push(norm);
+  }
+  return combined;
+}
+
 function readConfiguredMcpServerNames() {
   const configPath = path.join(AMBIENT_CODEX_HOME, "config.toml");
   const names = new Set();
@@ -477,7 +840,7 @@ function extractElicitationApp(params) {
   return { appId, appName, message, riskLevel };
 }
 
-function buildAcceptElicitationResponse(params, persistChoice) {
+export function buildAcceptElicitationResponse(params, persistChoice) {
   if (params?.mode === "url") return { action: "cancel" };
   const schema =
     params?.requestedSchema && typeof params.requestedSchema === "object"
@@ -494,11 +857,17 @@ function buildAcceptElicitationResponse(params, persistChoice) {
         ? field.enum.map(String)
         : [];
     if (options.length > 0) {
+      const isAlwaysOption = (o) => /(?:always|forever|permanent|global)/iu.test(o);
+      const isSessionOption = (o) =>
+        !isAlwaysOption(o) && /(?:^|[_-])session(?:$|[_-])|session$/iu.test(o.trim());
+      const isSingleUseOption = (o) =>
+        !isAlwaysOption(o) &&
+        !isSessionOption(o) &&
+        /^(?:once|(?:accept|approve|allow)(?:[_-]?once)?)$/iu.test(o.trim());
       const preferred =
         persistChoice === "session"
-          ? options.find((o) => o.toLowerCase().includes("session")) ??
-            options.find((o) => /^(?:once|accept|approve|allow)/iu.test(o))
-          : options.find((o) => /^(?:once|accept|approve|allow)/iu.test(o));
+          ? options.find(isSessionOption) ?? options.find(isSingleUseOption)
+          : options.find(isSingleUseOption);
       if (preferred !== undefined) content[key] = preferred;
     } else if (field.type === "boolean") {
       content[key] = false;
@@ -516,6 +885,85 @@ function buildAcceptElicitationResponse(params, persistChoice) {
     ...metaPersist,
     ...(schema ? { content } : {}),
   };
+}
+
+export function buildCuaTurnMetadata({ threadId, turnId } = {}) {
+  return {
+    "x-codex-turn-metadata": {
+      session_id: threadId,
+      turn_id: turnId,
+      thread_id: threadId,
+    },
+  };
+}
+
+export function resolveSessionApprovalPath(threadId, codexHome = AMBIENT_CODEX_HOME) {
+  const id = typeof threadId === "string" ? threadId.trim() : "";
+  if (!id || !/^[A-Za-z0-9._-]+$/u.test(id) || id === "." || id === ".." || id.includes("..")) {
+    return null;
+  }
+  return path.join(codexHome, "computer-use", "sessions", `${id}.toml`);
+}
+
+export function clearSessionApprovals(
+  threadId,
+  codexHome = AMBIENT_CODEX_HOME,
+  { unlinkSync = fs.unlinkSync } = {},
+) {
+  if (threadId === null || threadId === undefined || String(threadId).trim() === "") {
+    return { ok: true, removed: false, path: null };
+  }
+  const filePath = resolveSessionApprovalPath(threadId, codexHome);
+  if (!filePath) {
+    return {
+      ok: false,
+      removed: false,
+      path: null,
+      error: new Error(`Invalid session threadId for approval cleanup: ${String(threadId)}`),
+    };
+  }
+  try {
+    unlinkSync(filePath);
+    return { ok: true, removed: true, path: filePath };
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { ok: true, removed: false, path: filePath };
+    }
+    return { ok: false, removed: false, path: filePath, error: err };
+  }
+}
+
+export function clearSessionApprovalsForHomes(
+  threadId,
+  codexHomes = [AMBIENT_CODEX_HOME],
+  opts = {},
+) {
+  const uniqueHomes = [...new Set((codexHomes || [AMBIENT_CODEX_HOME]).filter(Boolean))];
+  if (uniqueHomes.length === 0) uniqueHomes.push(AMBIENT_CODEX_HOME);
+  const paths = [];
+  const errors = [];
+  let removed = false;
+  for (const home of uniqueHomes) {
+    const res = clearSessionApprovals(threadId, home, opts);
+    if (res.path) paths.push(res.path);
+    if (res.removed) removed = true;
+    if (!res.ok) errors.push({ path: res.path, error: res.error });
+  }
+  if (errors.length > 0) {
+    const first = errors[0];
+    const msg = errors
+      .map((e) => `${e.path || "invalid_thread_id"}: ${e.error?.message || String(e.error)}`)
+      .join("; ");
+    return {
+      ok: false,
+      removed,
+      paths,
+      errors,
+      error: new Error(`Failed to revoke cached Computer Use session approvals (${msg})`),
+      cause: first.error,
+    };
+  }
+  return { ok: true, removed, paths, errors: [] };
 }
 
 function isBoilerplateCuaDocs(text) {
@@ -991,6 +1439,11 @@ export function getRuntimeHints({ isError = false, content = [] } = {}) {
       "[HINT] Sky blocks restricted targets (such as Terminal or ChatGPT itself) for safety.",
     );
   }
+  if (/input_required did not complete within \d+ MRTR rounds/iu.test(joined)) {
+    hints.push(
+      '[HINT] Codex CLI hit its per-call MCP elicitation round limit (MRTR). Ensure ~/.config/codex-cu-bridge/allowlist.json uses "persist": "session" (the default), or split the script into smaller calls if it requires repeated approvals.',
+    );
+  }
   return hints;
 }
 
@@ -1047,12 +1500,30 @@ function saveScreenshot(base64Data, mimeType) {
   return { fullPath, bytes: buf.length };
 }
 
-class CodexAppServerSession {
-  constructor() {
+export class CodexAppServerSession {
+  constructor(deps = {}) {
+    this._spawn = deps.spawn ?? spawn;
+    this._loadAllowlist = deps.loadAllowlist ?? loadAllowlist;
+    this._clearSessionApprovalsForHomes =
+      deps.clearSessionApprovalsForHomes ?? clearSessionApprovalsForHomes;
+    this._resolveOfficialCuaReplConfig =
+      deps.resolveOfficialCuaReplConfig ?? resolveOfficialCuaReplConfig;
+    this._resolveAmbientCuaReplCodexHomes =
+      deps.resolveAmbientCuaReplCodexHomes ?? resolveAmbientCuaReplCodexHomes;
+    this._resolveCodexBinary = deps.resolveCodexBinary ?? resolveCodexBinary;
+    this._verifyOpenAiSignature = deps.verifyOpenAiSignature ?? verifyOpenAiSignature;
+    this._sleepMs = deps.sleepMs ?? sleepMs;
+    this._releaseViaAxMenu = deps.releaseViaAxMenu ?? releaseViaAxMenu;
+    this._getNativeSkyMenuState = deps.getNativeSkyMenuState ?? getNativeSkyMenuState;
+    this._minJsTimeoutMs = deps.minJsTimeoutMs ?? 5000;
+    this._jsRpcTimeoutGraceMs = deps.jsRpcTimeoutGraceMs ?? 15000;
+
+    this.activeChild = null;
+    this.retiringChildren = new Set();
+    this.pendingApprovalCleanups = new Map();
     this.proc = null;
     this.rl = null;
     this.nextId = 1;
-    this.pending = new Map();
     this.threadId = null;
     this.bootPromise = null;
     this.queue = Promise.resolve();
@@ -1060,7 +1531,7 @@ class CodexAppServerSession {
     this.activeElicitations = [];
     this.recentElicitations = [];
     this.touchedApps = new Map();
-    this.codexBin = resolveCodexBinary();
+    this.codexBin = this._resolveCodexBinary();
     this.startedAt = null;
     this.callCount = 0;
     this.turnSeq = 0;
@@ -1070,9 +1541,16 @@ class CodexAppServerSession {
     this.lastTurnEndedAt = null;
     this.isolationMode = "unknown";
     this.cuaReplConfigPath = null;
+    this.sessionApprovalCodexHomes = [AMBIENT_CODEX_HOME];
     this.unexpectedModelEvents = 0;
     this.cuaExtInstalled = false;
     this.inFlightJsPromise = null;
+    this.lastPolicyFingerprint = null;
+    this.policyGeneration = 0;
+    this.sessionApprovalsDirty = false;
+    this.activeCallPolicy = null;
+    this.stopping = false;
+    this.stopCleanupStarted = false;
   }
 
   enqueue(fn) {
@@ -1083,7 +1561,9 @@ class CodexAppServerSession {
 
   isAlive() {
     return Boolean(
-      this.proc &&
+      this.activeChild &&
+        this.proc === this.activeChild.proc &&
+        this.proc &&
         this.proc.exitCode === null &&
         !this.proc.killed &&
         this.threadId &&
@@ -1092,6 +1572,9 @@ class CodexAppServerSession {
   }
 
   async ensureStarted() {
+    if (this.stopping) {
+      throw new Error("codex-cu-bridge session is stopping");
+    }
     if (this.isAlive()) return;
     if (this.bootPromise) return this.bootPromise;
     this.bootPromise = this._start().finally(() => {
@@ -1100,26 +1583,167 @@ class CodexAppServerSession {
     return this.bootPromise;
   }
 
+  _collectPendingJsPromises() {
+    const promises = [];
+    if (this.inFlightJsPromise) {
+      promises.push(this.inFlightJsPromise);
+    }
+    if (this.activeChild?.remoteJsCalls?.size) {
+      for (const entry of this.activeChild.remoteJsCalls.values()) {
+        promises.push(entry.promise);
+      }
+    }
+    for (const child of this.retiringChildren) {
+      if (child?.remoteJsCalls?.size) {
+        for (const entry of child.remoteJsCalls.values()) {
+          promises.push(entry.promise);
+        }
+      }
+    }
+    return promises;
+  }
+
   async waitForInFlightJs(maxWaitMs = 1200) {
-    const inflight = this.inFlightJsPromise;
-    if (!inflight) return;
-    await Promise.race([
-      inflight,
-      new Promise((r) => setTimeout(r, maxWaitMs)),
-    ]);
+    const pending = this._collectPendingJsPromises();
+    if (pending.length === 0) return { hadInFlight: false, settled: true };
+    let timer = null;
+    const settled = await Promise.race([
+      Promise.all(pending).then(
+        () => true,
+        () => true,
+      ),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), maxWaitMs);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+    return { hadInFlight: true, settled };
+  }
+
+  _clearOrTrackApprovalCleanup(threadId, codexHomes = this.sessionApprovalCodexHomes) {
+    if (!threadId) {
+      return { ok: true, removed: false, paths: [], errors: [] };
+    }
+    const homes = [...new Set((codexHomes || this.sessionApprovalCodexHomes).filter(Boolean))];
+    const key = `${threadId}\0${homes.join("\0")}`;
+    const res = this._clearSessionApprovalsForHomes(threadId, homes);
+    if (res.ok) {
+      this.pendingApprovalCleanups.delete(key);
+    } else {
+      this.pendingApprovalCleanups.set(key, { threadId, codexHomes: homes });
+      this.sessionApprovalsDirty = true;
+    }
+    return res;
+  }
+
+  _clearPendingApprovalTargets(extraTargets = []) {
+    const targets = [];
+    const seen = new Set();
+    const addTarget = (threadId, codexHomes) => {
+      if (!threadId) return;
+      const homes = [...new Set((codexHomes || this.sessionApprovalCodexHomes).filter(Boolean))];
+      const key = `${threadId}\0${homes.join("\0")}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push({ threadId, codexHomes: homes });
+    };
+    for (const t of extraTargets) {
+      addTarget(t.threadId, t.codexHomes);
+    }
+    for (const pending of this.pendingApprovalCleanups.values()) {
+      addTarget(pending.threadId, pending.codexHomes);
+    }
+    if (targets.length === 0) {
+      return { ok: true, removed: false, paths: [], errors: [] };
+    }
+    let removed = false;
+    const paths = [];
+    const errors = [];
+    let firstError = null;
+    for (const t of targets) {
+      const res = this._clearOrTrackApprovalCleanup(t.threadId, t.codexHomes);
+      if (res.removed) removed = true;
+      if (Array.isArray(res.paths)) paths.push(...res.paths);
+      if (!res.ok) {
+        if (!firstError) firstError = res.error;
+        if (Array.isArray(res.errors)) errors.push(...res.errors);
+      }
+    }
+    if (firstError) {
+      return {
+        ok: false,
+        removed,
+        paths: [...new Set(paths)],
+        errors,
+        error: firstError,
+      };
+    }
+    return { ok: true, removed, paths: [...new Set(paths)], errors: [] };
+  }
+
+  _markRemoteJsCallsDirty() {
+    if (this.activeChild?.remoteJsCalls?.size) {
+      for (const entry of this.activeChild.remoteJsCalls.values()) {
+        entry.needsCleanup = true;
+      }
+    }
+    for (const child of this.retiringChildren) {
+      if (child?.remoteJsCalls?.size) {
+        for (const entry of child.remoteJsCalls.values()) {
+          entry.needsCleanup = true;
+        }
+      }
+    }
+  }
+
+  invalidateSessionApprovals() {
+    this.policyGeneration += 1;
+    this.sessionApprovalsDirty = true;
+    this._markRemoteJsCallsDirty();
+    const extraTargets = [];
+    if (this.activeChild?.threadId) {
+      extraTargets.push({ threadId: this.activeChild.threadId, codexHomes: this.activeChild.codexHomes });
+    } else if (this.threadId) {
+      extraTargets.push({ threadId: this.threadId, codexHomes: this.sessionApprovalCodexHomes });
+    }
+    for (const retiring of this.retiringChildren) {
+      if (retiring?.threadId) {
+        extraTargets.push({ threadId: retiring.threadId, codexHomes: retiring.codexHomes });
+      }
+    }
+    return this._clearPendingApprovalTargets(extraTargets);
+  }
+
+  _resolveChildRemoteJsCalls(child) {
+    if (!child || !child.remoteJsCalls) return;
+    for (const entry of child.remoteJsCalls.values()) {
+      entry.resolve();
+    }
+    child.remoteJsCalls.clear();
+  }
+
+  _rejectChildPending(child, err) {
+    if (!child || !child.pending) return;
+    for (const { reject, timer } of child.pending.values()) {
+      clearTimeout(timer);
+      reject(err);
+    }
+    child.pending.clear();
   }
 
   async _start() {
     this.stopChild();
     this.cuaExtInstalled = false;
-    this.codexBin = resolveCodexBinary();
+    this.codexBin = this._resolveCodexBinary();
 
     const officialCua =
-      process.env.CODEX_CU_USE_AMBIENT_HOME === "1" ? null : resolveOfficialCuaReplConfig();
+      process.env.CODEX_CU_USE_AMBIENT_HOME === "1" ? null : this._resolveOfficialCuaReplConfig();
 
     let spawnCwd;
     let spawnEnv;
     let args;
+    let codexHomes;
 
     if (officialCua) {
       ensureDir(ISOLATED_CODEX_HOME, 0o700);
@@ -1130,7 +1754,7 @@ class CodexAppServerSession {
       });
 
       if (process.env.CODEX_CU_VERIFY_SIGNATURES !== "0" && process.platform === "darwin") {
-        const replSig = verifyOpenAiSignature(officialCua.nodeReplPath);
+        const replSig = this._verifyOpenAiSignature(officialCua.nodeReplPath);
         if (!replSig.ok) {
           throw new Error(
             `Refusing unverified node_repl (${officialCua.nodeReplPath}): ${replSig.error || "invalid signature"}. Run 'codex-cu-bridge doctor' to inspect.`,
@@ -1138,7 +1762,7 @@ class CodexAppServerSession {
         }
         const nodePath = officialCua.server?.env?.NODE_REPL_NODE_PATH;
         if (nodePath) {
-          const nodeSig = verifyOpenAiSignature(nodePath);
+          const nodeSig = this._verifyOpenAiSignature(nodePath);
           if (!nodeSig.ok) {
             throw new Error(
               `Refusing unverified node binary (${nodePath}): ${nodeSig.error || "invalid signature"}. Run 'codex-cu-bridge doctor' to inspect.`,
@@ -1184,6 +1808,7 @@ class CodexAppServerSession {
       spawnEnv = buildSanitizedEnv({ codexHome: ISOLATED_CODEX_HOME });
       this.isolationMode = "isolated";
       this.cuaReplConfigPath = officialCua.configPath;
+      codexHomes = [officialCua.server?.env?.CODEX_HOME || AMBIENT_CODEX_HOME];
     } else {
       const disabledServers = readConfiguredMcpServerNames();
       args = [
@@ -1206,14 +1831,32 @@ class CodexAppServerSession {
       spawnEnv = buildSanitizedEnv({ codexHome: AMBIENT_CODEX_HOME });
       this.isolationMode = "ambient";
       this.cuaReplConfigPath = null;
+      codexHomes = this._resolveAmbientCuaReplCodexHomes(AMBIENT_CODEX_HOME);
     }
 
-    const proc = spawn(this.codexBin, args, {
+    const proc = this._spawn(this.codexBin, args, {
       cwd: spawnCwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: spawnEnv,
     });
+    let resolveExit;
+    const exitPromise = new Promise((res) => {
+      resolveExit = res;
+    });
+    const child = {
+      proc,
+      rl: null,
+      threadId: null,
+      codexHomes,
+      pending: new Map(),
+      remoteJsCalls: new Map(),
+      exited: false,
+      exitPromise,
+      resolveExit,
+    };
+    this.activeChild = child;
     this.proc = proc;
+    this.sessionApprovalCodexHomes = codexHomes;
     this.startedAt = new Date().toISOString();
     this.cuaReplStatus = "starting";
     let stderrTail = "";
@@ -1223,8 +1866,8 @@ class CodexAppServerSession {
     });
 
     proc.on("exit", (code, signal) => {
-      this.cuaReplStatus = "stopped";
-      this.threadId = null;
+      child.exited = true;
+      this.retiringChildren.delete(child);
       const cleanedStderr = stderrTail
         .replace(/\u001b\[[0-9;]*m/gu, "")
         .trim()
@@ -1234,16 +1877,34 @@ class CodexAppServerSession {
         .slice(-500);
       const suffix = cleanedStderr ? `\n${cleanedStderr}` : "";
       const err = new Error(`codex app-server exited (code=${code}, signal=${signal})${suffix}`);
-      for (const { reject, timer } of this.pending.values()) {
-        clearTimeout(timer);
-        reject(err);
+      this._rejectChildPending(child, err);
+      const retiredThreadId = child.threadId;
+      if (retiredThreadId) {
+        const cleanRes = this._clearOrTrackApprovalCleanup(retiredThreadId, child.codexHomes);
+        if (cleanRes.ok) {
+          child.threadId = null;
+        }
       }
-      this.pending.clear();
-      if (this.proc === proc) this.proc = null;
+      this._resolveChildRemoteJsCalls(child);
+      child.resolveExit();
+      if (this.activeChild !== child) {
+        return;
+      }
+      this.activeChild = null;
+      this.proc = null;
+      this.rl = null;
+      this.cuaReplStatus = "stopped";
+      this.threadId = null;
+      this.lastPolicyFingerprint = null;
+      this.sessionApprovalsDirty = this.pendingApprovalCleanups.size > 0;
+      this.activeCallPolicy = null;
     });
 
-    this.rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
-    this.rl.on("line", (line) => {
+    const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    child.rl = rl;
+    this.rl = rl;
+    rl.on("line", (line) => {
+      if (this.activeChild !== child) return;
       if (!line.trim()) return;
       let msg;
       try {
@@ -1251,7 +1912,7 @@ class CodexAppServerSession {
       } catch {
         return;
       }
-      this._handleMessage(msg);
+      this._handleMessage(child, msg);
     });
 
     await this._request(
@@ -1261,8 +1922,12 @@ class CodexAppServerSession {
         capabilities: { experimentalApi: true },
       },
       15000,
+      child,
     );
-    this._notify("initialized");
+    if (this.activeChild !== child) {
+      throw new Error("codex app-server was replaced during initialization");
+    }
+    this._notify("initialized", undefined, child);
 
     const threadResp = await this._request(
       "thread/start",
@@ -1280,49 +1945,87 @@ class CodexAppServerSession {
         },
       },
       20000,
+      child,
     );
-    this.threadId = threadResp?.thread?.id ?? null;
-    if (!this.threadId) {
+    const newThreadId = threadResp?.thread?.id ?? null;
+    if (!newThreadId) {
       throw new Error("codex app-server thread/start did not return a thread id");
     }
+    if (this.stopping || this.activeChild !== child) {
+      this._clearOrTrackApprovalCleanup(newThreadId, child.codexHomes);
+      throw new Error(
+        this.stopping
+          ? "codex-cu-bridge session stopped during thread/start"
+          : "codex app-server was replaced during thread/start",
+      );
+    }
+    child.threadId = newThreadId;
+    this.threadId = newThreadId;
   }
 
-  _send(msg) {
-    if (!this.proc || !this.proc.stdin.writable) {
+  _send(msg, child = this.activeChild) {
+    if (!child || !child.proc || !child.proc.stdin.writable) {
       throw new Error("codex app-server stdin is not writable");
     }
-    this.proc.stdin.write(JSON.stringify(msg) + "\n");
+    child.proc.stdin.write(JSON.stringify(msg) + "\n");
   }
 
-  _notify(method, params) {
+  _notify(method, params, child = this.activeChild) {
     const msg = { jsonrpc: "2.0", method };
     if (params !== undefined) msg.params = params;
-    this._send(msg);
+    this._send(msg, child);
   }
 
-  _request(method, params, timeoutMs = 60000) {
+  _request(method, params, timeoutMs = 60000, child = this.activeChild, { trackRemoteJs = false } = {}) {
     return new Promise((resolve, reject) => {
+      if (!child || !child.proc || !child.proc.stdin.writable) {
+        reject(new Error("codex app-server stdin is not writable"));
+        return;
+      }
       const id = this.nextId++;
+      let remoteEntry = null;
+      if (trackRemoteJs && child.remoteJsCalls) {
+        let resolveRemote;
+        const promise = new Promise((res) => {
+          resolveRemote = res;
+        });
+        remoteEntry = { promise, resolve: resolveRemote, needsCleanup: false };
+        child.remoteJsCalls.set(id, remoteEntry);
+      }
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        child.pending.delete(id);
         reject(new Error(`codex app-server request '${method}' timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      child.pending.set(id, { resolve, reject, timer });
       try {
-        this._send({ jsonrpc: "2.0", id, method, params });
+        this._send({ jsonrpc: "2.0", id, method, params }, child);
       } catch (err) {
         clearTimeout(timer);
-        this.pending.delete(id);
+        child.pending.delete(id);
+        if (remoteEntry && child.remoteJsCalls) {
+          child.remoteJsCalls.delete(id);
+          remoteEntry.resolve();
+        }
         reject(err);
       }
     });
   }
 
-  _handleMessage(msg) {
+  _handleMessage(child, msg) {
+    if (this.activeChild !== child) return;
+
     if (msg.method === undefined && msg.id !== undefined) {
-      const entry = this.pending.get(msg.id);
+      const remoteEntry = child.remoteJsCalls?.get(msg.id);
+      if (remoteEntry) {
+        child.remoteJsCalls.delete(msg.id);
+        if ((this.sessionApprovalsDirty || remoteEntry.needsCleanup) && child.threadId) {
+          this._clearOrTrackApprovalCleanup(child.threadId, child.codexHomes);
+        }
+        remoteEntry.resolve();
+      }
+      const entry = child.pending.get(msg.id);
       if (!entry) return;
-      this.pending.delete(msg.id);
+      child.pending.delete(msg.id);
       clearTimeout(entry.timer);
       if (msg.error) {
         entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
@@ -1335,11 +2038,7 @@ class CodexAppServerSession {
     if (typeof msg.method === "string" && (msg.method.startsWith("turn/") || msg.method.startsWith("item/"))) {
       this.unexpectedModelEvents += 1;
       const err = new Error(`Zero-token tripwire triggered: unexpected model activity (${msg.method})`);
-      for (const { reject, timer } of this.pending.values()) {
-        clearTimeout(timer);
-        reject(err);
-      }
-      this.pending.clear();
+      this._rejectChildPending(child, err);
       this.stopChild();
       return;
     }
@@ -1350,55 +2049,91 @@ class CodexAppServerSession {
     }
 
     if (msg.method === "mcpServer/elicitation/request" && msg.id !== undefined) {
-      this._handleElicitation(msg.id, msg.params);
+      this._handleElicitation(child, msg.id, msg.params);
       return;
     }
 
     // Cancel any other unexpected interactive server requests cleanly
     if (msg.method !== undefined && msg.id !== undefined) {
       try {
-        this._send({ jsonrpc: "2.0", id: msg.id, result: { action: "cancel" } });
+        this._send({ jsonrpc: "2.0", id: msg.id, result: { action: "cancel" } }, child);
       } catch {}
     }
   }
 
-  _handleElicitation(id, params) {
-    const policy = loadAllowlist();
+  _handleElicitation(child, id, params) {
+    if (this.activeChild !== child) return;
+    const policy = this._loadAllowlist();
+    const liveFingerprint = JSON.stringify(policy);
+    const drifted = Boolean(
+      this.activeCallPolicy &&
+        (liveFingerprint !== this.activeCallPolicy.fingerprint ||
+          this.policyGeneration !== this.activeCallPolicy.generation),
+    );
+    let revocationFailed = false;
+    if (drifted) {
+      this.policyGeneration += 1;
+      this.sessionApprovalsDirty = true;
+      this._markRemoteJsCallsDirty();
+      if (child?.threadId) {
+        const revoke = this._clearOrTrackApprovalCleanup(child.threadId, child.codexHomes);
+        if (!revoke.ok) {
+          revocationFailed = true;
+        }
+      }
+    }
+
     const info = extractElicitationApp(params);
     const candidates = [info.appId, info.appName].filter(Boolean);
 
     const deniedBy = matchesAny(policy.deniedApps, candidates);
-    let decision = "cancel";
+    let policyDecision = "cancel";
     let reason = "not_in_allowlist";
     let matchedRule = null;
 
-    if (deniedBy) {
-      decision = "cancel";
+    if (revocationFailed) {
+      policyDecision = "cancel";
+      reason = "revocation_failed";
+    } else if (deniedBy) {
+      policyDecision = "cancel";
       reason = `denied_by_rule:${deniedBy}`;
     } else if (policy.mode === "allow-all") {
-      decision = "accept";
+      policyDecision = "accept";
       reason = "mode:allow-all";
     } else if (policy.mode === "allowlist") {
       matchedRule = matchesAny(policy.allowedApps, candidates);
       if (matchedRule) {
-        decision = "accept";
+        policyDecision = "accept";
         reason = `allowed_by_rule:${matchedRule}`;
       }
     } else {
-      decision = "cancel";
+      policyDecision = "cancel";
       reason = "mode:ask";
+    }
+
+    // Build response first so audit logs and touchedApps always reflect the actual emitted action.
+    // Never persist a "session" grant when policy drifted, approvals are dirty, or no active call owns this elicitation.
+    const effectivePersist =
+      drifted || !this.activeCallPolicy || this.sessionApprovalsDirty ? "once" : policy.persist;
+    const response =
+      policyDecision === "accept"
+        ? buildAcceptElicitationResponse(params, effectivePersist)
+        : { action: "cancel" };
+    const actualDecision = response?.action === "accept" ? "accept" : "cancel";
+    if (policyDecision === "accept" && actualDecision !== "accept") {
+      reason = "unsatisfied_elicitation_schema";
     }
 
     const event = {
       at: new Date().toISOString(),
       ...info,
-      decision,
+      decision: actualDecision,
       reason,
     };
     this.activeElicitations.push(event);
     this.recentElicitations.push(event);
     if (this.recentElicitations.length > 20) this.recentElicitations.shift();
-    if (decision === "accept" && (info.appId || info.appName)) {
+    if (actualDecision === "accept" && (info.appId || info.appName)) {
       const key = info.appId || info.appName;
       this.touchedApps.set(key, {
         appId: info.appId || null,
@@ -1407,12 +2142,8 @@ class CodexAppServerSession {
       });
     }
 
-    const response =
-      decision === "accept"
-        ? buildAcceptElicitationResponse(params, policy.persist)
-        : { action: "cancel" };
     try {
-      this._send({ jsonrpc: "2.0", id, result: response });
+      this._send({ jsonrpc: "2.0", id, result: response }, child);
     } catch {}
   }
 
@@ -1425,219 +2156,298 @@ class CodexAppServerSession {
     timeoutMs = 120000,
   }) {
     return this.enqueue(async () => {
-      await this.ensureStarted();
-      this.activeElicitations = [];
-      this.callCount += 1;
-      if (!this.turnActive || !this.currentTurnId) {
-        this.turnSeq += 1;
-        this.turnActive = true;
-        this.currentTurnId = crypto.randomUUID();
-        this.lastTurnId = this.currentTurnId;
+      if (this.stopping) {
+        throw new Error("codex-cu-bridge session is stopping");
       }
-      const turnId = this.currentTurnId;
-      const turnMeta = JSON.stringify({
-        session_id: this.threadId,
-        turn_id: turnId,
-        thread_id: this.threadId,
-      });
-      const t0 = Date.now();
-      const effectiveTimeoutMs = Math.max(5000, Math.round(Number(timeoutMs) || 120000));
-      const invokeOnce = (scriptCode) => {
-        const req = this._request(
-          "mcpServer/tool/call",
-          {
-            threadId: this.threadId,
-            server: "cua_repl",
-            tool: "js",
-            arguments: {
-              code: String(scriptCode),
-              title: title ? String(title) : "Run Computer Use JS",
-              timeout_ms: effectiveTimeoutMs,
-            },
-            _meta: {
-              "x-codex-turn-metadata": turnMeta,
-            },
-          },
-          effectiveTimeoutMs + 15000,
-        );
-        const tracked = req.then(
-          () => undefined,
-          () => undefined,
-        );
-        this.inFlightJsPromise = tracked;
-        return req.finally(() => {
-          if (this.inFlightJsPromise === tracked) {
-            this.inFlightJsPromise = null;
+      // Never reuse a child that still has an unacknowledged timed-out remote JS call;
+      // retire it so any late write from the timed-out call stays isolated to the retired thread.
+      if (this.activeChild?.remoteJsCalls?.size > 0) {
+        this.stopChild();
+      }
+      await this.ensureStarted();
+      const child = this.activeChild;
+      const syncCallPolicy = () => {
+        const policy = this._loadAllowlist();
+        const policyFingerprint = JSON.stringify(policy);
+        const needsRevoke =
+          this.pendingApprovalCleanups.size > 0 ||
+          this.sessionApprovalsDirty ||
+          (this.lastPolicyFingerprint !== null && this.lastPolicyFingerprint !== policyFingerprint);
+        if (needsRevoke) {
+          const extraTargets = [];
+          if (child?.threadId) {
+            extraTargets.push({ threadId: child.threadId, codexHomes: child.codexHomes });
+          } else if (this.threadId) {
+            extraTargets.push({ threadId: this.threadId, codexHomes: this.sessionApprovalCodexHomes });
           }
-        });
+          const revoke = this._clearPendingApprovalTargets(extraTargets);
+          if (!revoke.ok) {
+            throw revoke.error;
+          }
+          this.sessionApprovalsDirty = false;
+          this.policyGeneration += 1;
+        }
+        this.lastPolicyFingerprint = policyFingerprint;
+        const snapshot = {
+          policy,
+          fingerprint: policyFingerprint,
+          generation: this.policyGeneration,
+        };
+        this.activeCallPolicy = snapshot;
+        return snapshot;
       };
 
-      // Always prepend CUA_EXT_BOOTSTRAP (idempotent via ??=) so kernel/inactivity/js_reset never drops cuaExt.
-      let raw;
+      let callPolicy = syncCallPolicy();
+      let resolveInFlightCall;
+      const inFlightCall = new Promise((resolve) => {
+        resolveInFlightCall = resolve;
+      });
+      this.inFlightJsPromise = inFlightCall;
       try {
-        raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
-      } catch (err) {
-        if (this.cuaReplStatus === "failed") {
-          this.stopChild();
+        this.activeElicitations = [];
+        this.callCount += 1;
+        if (!this.turnActive || !this.currentTurnId) {
+          this.turnSeq += 1;
+          this.turnActive = true;
+          this.currentTurnId = crypto.randomUUID();
+          this.lastTurnId = this.currentTurnId;
         }
-        throw err;
-      }
-      let retriedAfterInactivityReset = false;
-      if (isInactivityResetResponse(raw)) {
-        this.cuaExtInstalled = false;
-        if (isSelfInitializingCode(code)) {
+        const turnId = this.currentTurnId;
+        const turnMeta = buildCuaTurnMetadata({
+          threadId: this.threadId,
+          turnId,
+        });
+        const t0 = Date.now();
+        const effectiveTimeoutMs = Math.max(this._minJsTimeoutMs, Math.round(Number(timeoutMs) || 120000));
+        const invokeOnce = async (scriptCode) => {
+          if (this.stopping) {
+            throw new Error("codex-cu-bridge session is stopping");
+          }
+          try {
+            return await this._request(
+              "mcpServer/tool/call",
+              {
+                threadId: this.threadId,
+                server: "cua_repl",
+                tool: "js",
+                arguments: {
+                  code: String(scriptCode),
+                  title: title ? String(title) : "Run Computer Use JS",
+                  timeout_ms: effectiveTimeoutMs,
+                },
+                _meta: turnMeta,
+              },
+              effectiveTimeoutMs + this._jsRpcTimeoutGraceMs,
+              child,
+              { trackRemoteJs: true },
+            );
+          } catch (err) {
+            if (this.cuaReplStatus === "failed") {
+              this.stopChild();
+            }
+            if (/input_required did not complete within \d+ MRTR rounds/iu.test(err?.message || "")) {
+              const hint = getRuntimeHints({ isError: true, content: [{ type: "text", text: err.message }] })[0];
+              if (hint) {
+                throw new Error(`${err.message}\n${hint}`);
+              }
+            }
+            throw err;
+          }
+        };
+
+        // Always prepend CUA_EXT_BOOTSTRAP (idempotent via ??=) so kernel/inactivity/js_reset never drops cuaExt.
+        let raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
+        let retriedAfterInactivityReset = false;
+        if (isInactivityResetResponse(raw)) {
+          this.cuaExtInstalled = false;
+          if (isSelfInitializingCode(code)) {
+            callPolicy = syncCallPolicy();
+            this.activeElicitations = [];
+            retriedAfterInactivityReset = true;
+            raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
+          }
+        } else if (
+          raw?.isError &&
+          /Sky Computer Use (?:native pipe|service) startup (?:request )?failed/iu.test(
+            JSON.stringify(raw?.content ?? []),
+          )
+        ) {
+          await this._sleepMs(1200);
+          callPolicy = syncCallPolicy();
           this.activeElicitations = [];
-          retriedAfterInactivityReset = true;
           raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
         }
-      } else if (
-        raw?.isError &&
-        /Sky Computer Use (?:native pipe|service) startup (?:request )?failed/iu.test(
-          JSON.stringify(raw?.content ?? []),
-        )
-      ) {
-        await sleepMs(1200);
+        if (raw?.isError && /kernel reset/iu.test(JSON.stringify(raw?.content ?? []))) {
+          this.cuaExtInstalled = false;
+        } else if (!raw?.isError && !isInactivityResetResponse(raw)) {
+          this.cuaExtInstalled = true;
+        }
+        const elapsedMs = Date.now() - t0;
+        const elicitations = [...this.activeElicitations];
         this.activeElicitations = [];
-        raw = await invokeOnce(CUA_EXT_BOOTSTRAP + String(code));
-      }
-      if (raw?.isError && /kernel reset/iu.test(JSON.stringify(raw?.content ?? []))) {
-        this.cuaExtInstalled = false;
-      } else if (!raw?.isError && !isInactivityResetResponse(raw)) {
-        this.cuaExtInstalled = true;
-      }
-      const elapsedMs = Date.now() - t0;
-      const elicitations = [...this.activeElicitations];
-      this.activeElicitations = [];
 
-      const content = [];
-      const savedImages = [];
-      const spilledOutputs = [];
-      let docsOmitted = false;
-      const inlineBudget = { usedBytes: 0, usedLines: 0 };
+        const content = [];
+        const savedImages = [];
+        const spilledOutputs = [];
+        let docsOmitted = false;
+        const inlineBudget = { usedBytes: 0, usedLines: 0 };
 
-      for (const item of raw?.content ?? []) {
-        if (item?.type === "text" && typeof item.text === "string") {
-          if (isBoilerplateCuaDocs(item.text)) {
-            ensureDir(CACHE_DIR);
+        for (const item of raw?.content ?? []) {
+          if (item?.type === "text" && typeof item.text === "string") {
+            if (isBoilerplateCuaDocs(item.text)) {
+              ensureDir(CACHE_DIR);
+              try {
+                fs.writeFileSync(DOCS_CACHE_PATH, item.text, "utf8");
+              } catch {}
+              if (!includeDocs) {
+                docsOmitted = true;
+                continue;
+              }
+            }
+            const spilled = applyCumulativeTextSpill(item.text, inlineBudget, { fullOutput });
+            if (spilled.spilled) {
+              spilledOutputs.push({ path: spilled.path, bytes: spilled.bytes, lines: spilled.lines });
+            }
+            content.push({ type: "text", text: spilled.text });
+          } else if (item?.type === "image" && typeof item.data === "string") {
+            const saved = saveScreenshot(item.data, item.mimeType || "image/png");
+            savedImages.push({ path: saved.fullPath, bytes: saved.bytes, mimeType: item.mimeType || "image/png" });
+            if (saveImagesOnly) {
+              content.push({
+                type: "text",
+                text: `[screenshot saved: ${saved.fullPath} (${saved.bytes} bytes)]`,
+              });
+            } else {
+              content.push({
+                type: "image",
+                data: item.data,
+                mimeType: item.mimeType || "image/png",
+              });
+              content.push({
+                type: "text",
+                text: `[screenshot saved: ${saved.fullPath}]`,
+              });
+            }
+          } else if (item) {
+            content.push(item);
+          }
+        }
+
+        const blocked = elicitations.filter((e) => e.decision !== "accept");
+        if (blocked.length > 0) {
+          const lines = blocked.map((b) => {
+            const target = b.appId || b.appName;
+            return (
+              `[APPROVAL_REQUIRED] Blocked access to "${b.appName}"` +
+              (b.appId ? ` (${b.appId})` : "") +
+              ` [reason=${b.reason}, risk=${b.riskLevel}].\n` +
+              `Ask the user for confirmation before operating this app. To allow it, run:\n` +
+              `  codex-cu-bridge allow add "${target}"`
+            );
+          });
+          content.push({ type: "text", text: lines.join("\n\n") });
+        }
+
+        if (content.length === 0) {
+          content.push({
+            type: "text",
+            text: docsOmitted ? "(ok; initial cua_repl docs cached)" : "(ok)",
+          });
+        }
+
+        const runtimeHints = getRuntimeHints({
+          isError: Boolean(raw?.isError),
+          content,
+        });
+        if (runtimeHints.length > 0) {
+          content.push({ type: "text", text: runtimeHints.join("\n") });
+        }
+
+        const toolSurface = raw?._meta?.["codex/toolSurface"] ?? null;
+        const rawSurfaceAppId = toolSurface?.app?.appId;
+        const surfaceAppId = typeof rawSurfaceAppId === "string" ? rawSurfaceAppId.trim() : "";
+        const existingTouched = surfaceAppId ? this.touchedApps.get(surfaceAppId) : null;
+        if (
+          shouldRecordTouchedSurfaceApp({
+            surfaceAppId,
+            elicitations,
+            rawIsError: Boolean(raw?.isError),
+            content,
+            alreadyTouched: Boolean(existingTouched),
+          })
+        ) {
+          const acceptedMatch = [...elicitations]
+            .reverse()
+            .find(
+              (e) =>
+                e.decision === "accept" &&
+                ((e.appId && e.appId.trim().toLowerCase() === surfaceAppId.toLowerCase()) ||
+                  (e.appName && e.appName.trim().toLowerCase() === surfaceAppId.toLowerCase())),
+            );
+          this.touchedApps.set(surfaceAppId, {
+            appId: surfaceAppId,
+            appName:
+              existingTouched?.appName ||
+              acceptedMatch?.appName ||
+              toolSurface?.app?.displayName ||
+              surfaceAppId,
+            lastTouchedAt: new Date().toISOString(),
+          });
+        }
+
+        return {
+          isError: Boolean(raw?.isError) || blocked.length > 0,
+          content,
+          meta: {
+            elapsedMs,
+            nodeReplExecutionDurationMs: raw?._meta?.["codex/nodeReplExecutionDurationMs"] ?? null,
+            toolSurface,
+            docsOmitted,
+            retriedAfterInactivityReset,
+            savedImages,
+            spilledOutputs,
+            elicitations,
+          },
+        };
+      } finally {
+        if (this.activeChild === child) {
+          this.activeCallPolicy = null;
+          let driftedAtExit = this.sessionApprovalsDirty || this.policyGeneration !== callPolicy.generation;
+          if (!driftedAtExit) {
             try {
-              fs.writeFileSync(DOCS_CACHE_PATH, item.text, "utf8");
-            } catch {}
-            if (!includeDocs) {
-              docsOmitted = true;
-              continue;
+              driftedAtExit = JSON.stringify(this._loadAllowlist()) !== callPolicy.fingerprint;
+            } catch {
+              driftedAtExit = true;
             }
           }
-          const spilled = applyCumulativeTextSpill(item.text, inlineBudget, { fullOutput });
-          if (spilled.spilled) {
-            spilledOutputs.push({ path: spilled.path, bytes: spilled.bytes, lines: spilled.lines });
+          if (driftedAtExit) {
+            this.sessionApprovalsDirty = true;
+            this._markRemoteJsCallsDirty();
+            if (child?.threadId) {
+              this._clearOrTrackApprovalCleanup(child.threadId, child.codexHomes);
+            }
           }
-          content.push({ type: "text", text: spilled.text });
-        } else if (item?.type === "image" && typeof item.data === "string") {
-          const saved = saveScreenshot(item.data, item.mimeType || "image/png");
-          savedImages.push({ path: saved.fullPath, bytes: saved.bytes, mimeType: item.mimeType || "image/png" });
-          if (saveImagesOnly) {
-            content.push({
-              type: "text",
-              text: `[screenshot saved: ${saved.fullPath} (${saved.bytes} bytes)]`,
-            });
-          } else {
-            content.push({
-              type: "image",
-              data: item.data,
-              mimeType: item.mimeType || "image/png",
-            });
-            content.push({
-              type: "text",
-              text: `[screenshot saved: ${saved.fullPath}]`,
-            });
-          }
-        } else if (item) {
-          content.push(item);
         }
+        if (this.inFlightJsPromise === inFlightCall) {
+          this.inFlightJsPromise = null;
+        }
+        resolveInFlightCall();
       }
-
-      const blocked = elicitations.filter((e) => e.decision !== "accept");
-      if (blocked.length > 0) {
-        const lines = blocked.map((b) => {
-          const target = b.appId || b.appName;
-          return (
-            `[APPROVAL_REQUIRED] Blocked access to "${b.appName}"` +
-            (b.appId ? ` (${b.appId})` : "") +
-            ` [reason=${b.reason}, risk=${b.riskLevel}].\n` +
-            `Ask the user for confirmation before operating this app. To allow it, run:\n` +
-            `  codex-cu-bridge allow add "${target}"`
-          );
-        });
-        content.push({ type: "text", text: lines.join("\n\n") });
-      }
-
-      if (content.length === 0) {
-        content.push({
-          type: "text",
-          text: docsOmitted ? "(ok; initial cua_repl docs cached)" : "(ok)",
-        });
-      }
-
-      const runtimeHints = getRuntimeHints({
-        isError: Boolean(raw?.isError),
-        content,
-      });
-      if (runtimeHints.length > 0) {
-        content.push({ type: "text", text: runtimeHints.join("\n") });
-      }
-
-      const toolSurface = raw?._meta?.["codex/toolSurface"] ?? null;
-      const rawSurfaceAppId = toolSurface?.app?.appId;
-      const surfaceAppId = typeof rawSurfaceAppId === "string" ? rawSurfaceAppId.trim() : "";
-      const existingTouched = surfaceAppId ? this.touchedApps.get(surfaceAppId) : null;
-      if (
-        shouldRecordTouchedSurfaceApp({
-          surfaceAppId,
-          elicitations,
-          rawIsError: Boolean(raw?.isError),
-          content,
-          alreadyTouched: Boolean(existingTouched),
-        })
-      ) {
-        const acceptedMatch = [...elicitations]
-          .reverse()
-          .find(
-            (e) =>
-              e.decision === "accept" &&
-              ((e.appId && e.appId.trim().toLowerCase() === surfaceAppId.toLowerCase()) ||
-                (e.appName && e.appName.trim().toLowerCase() === surfaceAppId.toLowerCase())),
-          );
-        this.touchedApps.set(surfaceAppId, {
-          appId: surfaceAppId,
-          appName:
-            existingTouched?.appName ||
-            acceptedMatch?.appName ||
-            toolSurface?.app?.displayName ||
-            surfaceAppId,
-          lastTouchedAt: new Date().toISOString(),
-        });
-      }
-
-      return {
-        isError: Boolean(raw?.isError) || blocked.length > 0,
-        content,
-        meta: {
-          elapsedMs,
-          nodeReplExecutionDurationMs: raw?._meta?.["codex/nodeReplExecutionDurationMs"] ?? null,
-          toolSurface,
-          docsOmitted,
-          retriedAfterInactivityReset,
-          savedImages,
-          spilledOutputs,
-          elicitations,
-        },
-      };
     });
   }
 
   async endTurn(reason = "Stop", { skipCleanup = false, waitMs = 2500 } = {}) {
     await this.waitForInFlightJs(1200);
     return this.enqueue(async () => {
+      if (this.stopCleanupStarted) {
+        return {
+          ended: false,
+          pinkDotCleared: false,
+          method: "aborted",
+          reason: "stopping",
+          touchedApps: [...this.touchedApps.values()],
+        };
+      }
       const hadActiveTurn = Boolean(this.isAlive() && this.turnActive);
       const threadId = this.threadId;
       const turnId = this.currentTurnId || this.lastTurnId || null;
@@ -1679,9 +2489,9 @@ class CodexAppServerSession {
       if (!skipCleanup && process.platform === "darwin") {
         if (touchedApps.length > 0) {
           const targets = touchedApps.flatMap((t) => [t.appId, t.appName].filter(Boolean));
-          axRelease = releaseViaAxMenu({ targets, all: false, waitMs });
+          axRelease = this._releaseViaAxMenu({ targets, all: false, waitMs });
         } else {
-          menuState = getNativeSkyMenuState();
+          menuState = this._getNativeSkyMenuState();
         }
       }
 
@@ -1717,6 +2527,9 @@ class CodexAppServerSession {
 
   async resetJs() {
     return this.enqueue(async () => {
+      if (this.stopping) {
+        throw new Error("codex-cu-bridge session is stopping");
+      }
       await this.ensureStarted();
       this.cuaExtInstalled = false;
       const raw = await this._request(
@@ -1757,33 +2570,310 @@ class CodexAppServerSession {
       startedAt: this.startedAt,
       callCount: this.callCount,
       allowlistPath: ALLOWLIST_PATH,
-      policy: loadAllowlist(),
+      policy: this._loadAllowlist(),
       touchedApps: [...this.touchedApps.values()],
       recentElicitations: this.recentElicitations.slice(-10),
     };
   }
 
   stopChild() {
-    if (this.rl) {
-      try {
-        this.rl.close();
-      } catch {}
-      this.rl = null;
-    }
-    if (this.proc) {
-      const p = this.proc;
-      this.proc = null;
-      try {
-        p.kill("SIGTERM");
-      } catch {}
+    const retiring = this.activeChild;
+    this.activeChild = null;
+    this.proc = null;
+    this.rl = null;
+    const prevThreadId = retiring?.threadId ?? this.threadId;
+    const prevHomes = retiring?.codexHomes ?? this.sessionApprovalCodexHomes;
+    if (retiring && !retiring.exited) {
+      this.retiringChildren.add(retiring);
     }
     this.threadId = null;
     this.cuaReplStatus = "stopped";
     this.cuaExtInstalled = false;
+    this.lastPolicyFingerprint = null;
+    this.sessionApprovalsDirty = this.pendingApprovalCleanups.size > 0;
+    this.activeCallPolicy = null;
+    if (retiring?.rl) {
+      try {
+        retiring.rl.close();
+      } catch {}
+      retiring.rl = null;
+    }
+    this._rejectChildPending(retiring, new Error("codex app-server stopped"));
+    if (retiring?.proc) {
+      const p = retiring.proc;
+      try {
+        p.kill("SIGTERM");
+      } catch {}
+    }
+    if (prevThreadId) {
+      this._clearOrTrackApprovalCleanup(prevThreadId, prevHomes);
+    }
+  }
+
+  async stopAndCleanup({ waitMs = 2000, retryIntervalMs = 100 } = {}) {
+    this.stopping = true;
+    this.stopCleanupStarted = true;
+    const totalWaitMs = Math.max(0, Number(waitMs) || 0);
+    const deadline = Date.now() + totalWaitMs;
+    const sigkillAt = Date.now() + Math.min(1000, Math.floor(totalWaitMs / 2));
+    let sentSigkill = false;
+    this.stopChild();
+
+    while (this.retiringChildren.size > 0) {
+      const now = Date.now();
+      const remainingMs = deadline - now;
+      if (remainingMs <= 0) break;
+      if (!sentSigkill && now >= sigkillAt) {
+        sentSigkill = true;
+        for (const retiring of this.retiringChildren) {
+          if (retiring?.proc && !retiring.exited) {
+            try {
+              retiring.proc.kill("SIGKILL");
+            } catch {}
+          }
+        }
+      }
+      const exitPromises = [...this.retiringChildren].map((c) => c.exitPromise).filter(Boolean);
+      if (exitPromises.length === 0) break;
+      const stepWaitMs =
+        !sentSigkill && sigkillAt > now ? Math.min(remainingMs, sigkillAt - now) : remainingMs;
+      let timer = null;
+      await Promise.race([
+        Promise.all(exitPromises),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.max(1, stepWaitMs));
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    }
+
+    const collectAllTargets = () => {
+      const targets = [];
+      if (this.activeChild?.threadId) {
+        targets.push({ threadId: this.activeChild.threadId, codexHomes: this.activeChild.codexHomes });
+      }
+      for (const retiring of this.retiringChildren) {
+        if (retiring?.threadId) {
+          targets.push({ threadId: retiring.threadId, codexHomes: retiring.codexHomes });
+        }
+      }
+      return targets;
+    };
+
+    let cleanupRes = this._clearPendingApprovalTargets(collectAllTargets());
+    while (!cleanupRes.ok) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      await this._sleepMs(Math.min(Math.max(10, Number(retryIntervalMs) || 100), remainingMs));
+      cleanupRes = this._clearPendingApprovalTargets(collectAllTargets());
+    }
+
+    const unexitedChildren = this.retiringChildren.size;
+    const remainingApprovalPaths = [
+      ...new Set((cleanupRes.errors || []).map((e) => e.path).filter(Boolean)),
+    ];
+    const ok = unexitedChildren === 0 && cleanupRes.ok;
+    const errorParts = [];
+    if (unexitedChildren > 0) {
+      errorParts.push(`Timed out waiting for ${unexitedChildren} retiring child process(es) to exit`);
+    }
+    if (!cleanupRes.ok) {
+      errorParts.push(cleanupRes.error?.message || "Failed to delete cached approval file(s)");
+    }
+    return {
+      ok,
+      childrenExited: unexitedChildren === 0,
+      unexitedChildren,
+      approvalsCleared: cleanupRes.ok,
+      remainingApprovalPaths,
+      ...(errorParts.length > 0 ? { error: errorParts.join("; ") } : {}),
+    };
   }
 }
 
 // ---------- Local Unix Socket Daemon ----------
+
+export async function handleStopOp(
+  session,
+  { endWaitMs = 2500, endTimeoutMs = 4500, cleanupWaitMs = 2000, retryIntervalMs = 100 } = {},
+) {
+  session.stopping = true;
+  let endTimer = null;
+  const endRes = await Promise.race([
+    session.endTurn("Stop", { waitMs: endWaitMs }).catch((err) => ({
+      ended: false,
+      pinkDotCleared: false,
+      error: err?.message || String(err),
+    })),
+    new Promise((resolve) => {
+      endTimer = setTimeout(
+        () => resolve({ ended: false, pinkDotCleared: false, timeout: true }),
+        endTimeoutMs,
+      );
+    }),
+  ]).finally(() => {
+    if (endTimer) clearTimeout(endTimer);
+  });
+  const cleanup = await session.stopAndCleanup({
+    waitMs: cleanupWaitMs,
+    retryIntervalMs,
+  });
+  return {
+    stopping: true,
+    turnEnded: endRes,
+    cleanup,
+  };
+}
+
+export async function handleInvalidateApprovalsOp(session, { waitMs = 1200 } = {}) {
+  const first = session.invalidateSessionApprovals();
+  if (!first.ok) {
+    throw first.error;
+  }
+  const waitRes = await session.waitForInFlightJs(waitMs);
+  if (waitRes.hadInFlight && !waitRes.settled) {
+    throw new Error(
+      `Timed out after ${waitMs}ms waiting for an in-flight Computer Use JS call to settle; cached approvals cannot be confirmed revoked while the call is still running.`,
+    );
+  }
+  let second = null;
+  if (waitRes.hadInFlight) {
+    second = session.invalidateSessionApprovals();
+    if (!second.ok) {
+      throw second.error;
+    }
+  }
+  return {
+    ok: true,
+    revoked: Boolean(first.removed || second?.removed),
+    hadInFlightJs: waitRes.hadInFlight,
+    paths: [...new Set([...(first.paths || []), ...(second?.paths || [])])],
+  };
+}
+
+export function createDaemonShutdownCoordinator({
+  session,
+  stopOpFn = handleStopOp,
+  onStart = () => {},
+  onBeforeExit = () => {},
+  exit = (code) => process.exit(code),
+  endWaitMs = 2500,
+  endTimeoutMs = 4500,
+  cleanupWaitMs = 2000,
+  retryIntervalMs = 100,
+  flushTimeoutMs = 500,
+} = {}) {
+  let stopPromise = null;
+  let shutdownPromise = null;
+  const pendingStopFlushes = new Set();
+
+  function ensureStopPromise() {
+    if (!stopPromise) {
+      try {
+        onStart();
+      } catch {}
+      stopPromise = Promise.resolve().then(() =>
+        stopOpFn(session, {
+          endWaitMs,
+          endTimeoutMs,
+          cleanupWaitMs,
+          retryIntervalMs,
+        }),
+      );
+      // Set stopping synchronously before any microtask so concurrent ops cannot start new children.
+      if (session) session.stopping = true;
+    }
+    return stopPromise;
+  }
+
+  function shutdown(code = 0) {
+    if (shutdownPromise) return shutdownPromise;
+    const stopP = ensureStopPromise();
+    shutdownPromise = (async () => {
+      let finalCode = code;
+      try {
+        const stopRes = await stopP;
+        if (!stopRes || stopRes.cleanup?.ok !== true) {
+          finalCode = 1;
+        }
+      } catch {
+        finalCode = 1;
+      }
+
+      const flushDeadline = Date.now() + Math.max(50, Number(flushTimeoutMs) || 500) + 150;
+      while (pendingStopFlushes.size > 0) {
+        const remaining = flushDeadline - Date.now();
+        if (remaining <= 0) break;
+        let timer = null;
+        await Promise.race([
+          Promise.allSettled([...pendingStopFlushes]),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, remaining);
+            if (typeof timer.unref === "function") timer.unref();
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+      }
+
+      try {
+        onBeforeExit();
+      } catch {}
+      exit(finalCode);
+      return finalCode;
+    })();
+    return shutdownPromise;
+  }
+
+  async function handleStopRequest(writeReplyFn) {
+    let resolveFlush;
+    const flushPromise = new Promise((resolve) => {
+      resolveFlush = resolve;
+    });
+    pendingStopFlushes.add(flushPromise);
+    const stopP = ensureStopPromise();
+    let stopRes;
+    let stopErr = null;
+    let exitCode = 0;
+    try {
+      try {
+        stopRes = await stopP;
+        exitCode = stopRes?.cleanup?.ok === true ? 0 : 1;
+      } catch (err) {
+        stopErr = err;
+        exitCode = 1;
+      }
+      if (typeof writeReplyFn === "function") {
+        let flushTimer = null;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => writeReplyFn({ result: stopRes, error: stopErr })),
+            new Promise((resolve) => {
+              flushTimer = setTimeout(resolve, Math.max(50, Number(flushTimeoutMs) || 500));
+              if (typeof flushTimer.unref === "function") flushTimer.unref();
+            }),
+          ]);
+        } catch {
+          // Best-effort reply flush; still proceed to shutdown
+        } finally {
+          if (flushTimer) clearTimeout(flushTimer);
+        }
+      }
+    } finally {
+      pendingStopFlushes.delete(flushPromise);
+      resolveFlush();
+    }
+    void shutdown(exitCode);
+    return { result: stopRes, error: stopErr };
+  }
+
+  return {
+    isStopping: () => Boolean(stopPromise || shutdownPromise),
+    handleStopRequest,
+    shutdown,
+  };
+}
 
 function runDaemon() {
   ensureDir(CACHE_DIR);
@@ -1796,7 +2886,6 @@ function runDaemon() {
   const session = new CodexAppServerSession();
   let idleTimer = null;
   let turnIdleTimer = null;
-  let shuttingDown = false;
 
   function clearTurnIdle() {
     if (turnIdleTimer) {
@@ -1805,9 +2894,37 @@ function runDaemon() {
     }
   }
 
+  function clearAllTimers() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    clearTurnIdle();
+  }
+
+  let server = null;
+  const shutdownCoordinator = createDaemonShutdownCoordinator({
+    session,
+    onStart: () => {
+      clearAllTimers();
+    },
+    onBeforeExit: () => {
+      try {
+        server?.close();
+      } catch {}
+      try {
+        fs.rmSync(SOCKET_PATH, { force: true });
+      } catch {}
+      try {
+        fs.rmSync(PID_PATH, { force: true });
+      } catch {}
+    },
+    exit: (code) => process.exit(code),
+  });
+
   function scheduleTurnIdle() {
     clearTurnIdle();
-    if (DEFAULT_TURN_IDLE_SEC > 0 && session.turnActive) {
+    if (DEFAULT_TURN_IDLE_SEC > 0 && session.turnActive && !shutdownCoordinator.isStopping()) {
       turnIdleTimer = setTimeout(() => {
         turnIdleTimer = null;
         session.endTurn("Stop").catch(() => {});
@@ -1818,16 +2935,16 @@ function runDaemon() {
 
   function bumpIdle() {
     if (idleTimer) clearTimeout(idleTimer);
-    if (DEFAULT_IDLE_TIMEOUT_SEC > 0) {
+    if (DEFAULT_IDLE_TIMEOUT_SEC > 0 && !shutdownCoordinator.isStopping()) {
       idleTimer = setTimeout(() => {
-        shutdown(0);
+        void shutdownCoordinator.shutdown(0);
       }, DEFAULT_IDLE_TIMEOUT_SEC * 1000);
       idleTimer.unref();
     }
   }
   bumpIdle();
 
-  const server = net.createServer((socket) => {
+  server = net.createServer((socket) => {
     let buf = "";
     socket.on("data", (chunk) => {
       buf += chunk.toString("utf8");
@@ -1876,14 +2993,28 @@ function runDaemon() {
         clearTurnIdle();
         await session.endTurn("Stop", { waitMs: 2500 });
         result = await session.resetJs();
+      } else if (req.op === "invalidate_approvals") {
+        result = await handleInvalidateApprovalsOp(session, { waitMs: 1200 });
       } else if (req.op === "stop") {
         clearTurnIdle();
-        const endRes = await Promise.race([
-          session.endTurn("Stop", { waitMs: 2500 }),
-          new Promise((r) => setTimeout(() => r({ ended: false, pinkDotCleared: false, timeout: true }), 4500)),
-        ]);
-        socket.write(JSON.stringify({ id, result: { stopping: true, turnEnded: endRes } }) + "\n", () => {
-          shutdown(0);
+        await shutdownCoordinator.handleStopRequest(({ result: stopRes, error: stopErr }) => {
+          if (socket.destroyed) return;
+          const payload = stopErr
+            ? JSON.stringify({ id, error: stopErr?.message || String(stopErr) }) + "\n"
+            : JSON.stringify({ id, result: stopRes }) + "\n";
+          return new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              socket.off("error", finish);
+              socket.off("close", finish);
+              resolve();
+            };
+            socket.once("error", finish);
+            socket.once("close", finish);
+            socket.end(payload, finish);
+          });
         });
         return;
       } else {
@@ -1899,32 +3030,8 @@ function runDaemon() {
     }
   }
 
-  async function shutdown(code = 0) {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (idleTimer) clearTimeout(idleTimer);
-    clearTurnIdle();
-    try {
-      await Promise.race([
-        session.endTurn("Stop", { waitMs: 2000 }),
-        new Promise((r) => setTimeout(r, 3000)),
-      ]);
-    } catch {}
-    session.stopChild();
-    try {
-      server.close();
-    } catch {}
-    try {
-      fs.rmSync(SOCKET_PATH, { force: true });
-    } catch {}
-    try {
-      fs.rmSync(PID_PATH, { force: true });
-    } catch {}
-    process.exit(code);
-  }
-
-  process.on("SIGTERM", () => void shutdown(0));
-  process.on("SIGINT", () => void shutdown(0));
+  process.on("SIGTERM", () => void shutdownCoordinator.shutdown(0));
+  process.on("SIGINT", () => void shutdownCoordinator.shutdown(0));
 
   server.listen(SOCKET_PATH, () => {
     try {
@@ -3309,6 +4416,64 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+export async function syncDaemonAllowlistRevocation({
+  sendFn = sendToDaemonRaw,
+  socketPath = SOCKET_PATH,
+} = {}) {
+  if (!fs.existsSync(socketPath)) {
+    return { synced: false, reason: "daemon_not_running" };
+  }
+  try {
+    const res = await sendFn({ op: "invalidate_approvals" }, 4000);
+    if (!res || res.ok !== true) {
+      throw new Error(res?.error || "Daemon did not confirm session approval revocation.");
+    }
+    return { synced: true, ...res };
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+      return { synced: false, reason: "daemon_not_running" };
+    }
+    throw new Error(
+      `Saved ${ALLOWLIST_PATH}, but failed to revoke cached session approvals in running daemon: ${err?.message || String(err)}. Run 'codex-cu-bridge stop' to ensure revocation.`,
+    );
+  }
+}
+
+export async function runStopCli({
+  sendFn = sendToDaemonRaw,
+  releaseFn = releaseViaAxMenu,
+} = {}) {
+  let res;
+  try {
+    res = await sendFn({ op: "stop" }, 10000);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ECONNREFUSED") {
+      return { stopped: false, running: false, message: "codex-cu-bridge daemon is not running." };
+    }
+    throw new Error(`Failed to stop codex-cu-bridge daemon cleanly: ${err?.message || String(err)}`);
+  }
+  const te = res?.turnEnded;
+  if (te?.pinkDotCleared === false && Array.isArray(te?.touchedApps) && te.touchedApps.length > 0) {
+    const targets = te.touchedApps.flatMap((t) => [t.appId, t.appName].filter(Boolean));
+    releaseFn({ targets, all: false, waitMs: 2500 });
+  }
+  if (!res || typeof res.cleanup !== "object" || res.cleanup === null || typeof res.cleanup.ok !== "boolean") {
+    throw new Error(
+      "Stopped codex-cu-bridge daemon, but session approval cleanup is unverified (legacy or unexpected daemon stop response). Verify no stale session approval files remain under ~/.codex/computer-use/sessions/ or ~/.cache/codex-cu-bridge/codex-home/computer-use/sessions/.",
+    );
+  }
+  if (res.cleanup.ok !== true) {
+    const pathsSuffix =
+      Array.isArray(res.cleanup.remainingApprovalPaths) && res.cleanup.remainingApprovalPaths.length > 0
+        ? ` Remaining approval file(s): ${res.cleanup.remainingApprovalPaths.join(", ")}.`
+        : "";
+    throw new Error(
+      `Stopped codex-cu-bridge daemon, but session approval cleanup failed: ${res.cleanup.error || "unknown error"}.${pathsSuffix}`,
+    );
+  }
+  return { stopped: true, running: true, message: "Stopped codex-cu-bridge daemon.", result: res };
+}
+
 async function runCli(argv) {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === "-h" || cmd === "--help") {
@@ -3379,6 +4544,7 @@ async function runCli(argv) {
       if (!policy.allowedApps.includes(value)) policy.allowedApps.push(value);
       policy.deniedApps = policy.deniedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
+      await syncDaemonAllowlistRevocation();
       console.log(`Added "${value}" to allowedApps (${ALLOWLIST_PATH})`);
       return;
     }
@@ -3386,6 +4552,7 @@ async function runCli(argv) {
       maybeRequireAuth(`Remove "${value}" from codex-cu-bridge Computer Use allowlist`);
       policy.allowedApps = policy.allowedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
+      await syncDaemonAllowlistRevocation();
       console.log(`Removed "${value}" from allowedApps (${ALLOWLIST_PATH})`);
       return;
     }
@@ -3394,6 +4561,7 @@ async function runCli(argv) {
       if (!policy.deniedApps.includes(value)) policy.deniedApps.push(value);
       policy.allowedApps = policy.allowedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
+      await syncDaemonAllowlistRevocation();
       console.log(`Added "${value}" to deniedApps (${ALLOWLIST_PATH})`);
       return;
     }
@@ -3401,6 +4569,7 @@ async function runCli(argv) {
       maybeRequireAuth(`Undeny "${value}" in codex-cu-bridge Computer Use allowlist`);
       policy.deniedApps = policy.deniedApps.filter((x) => x.toLowerCase() !== value.toLowerCase());
       saveAllowlist(policy);
+      await syncDaemonAllowlistRevocation();
       console.log(`Removed "${value}" from deniedApps (${ALLOWLIST_PATH})`);
       return;
     }
@@ -3408,6 +4577,7 @@ async function runCli(argv) {
       maybeRequireAuth(`Set codex-cu-bridge allowlist mode to "${value}"`);
       policy.mode = value;
       saveAllowlist(policy);
+      await syncDaemonAllowlistRevocation();
       console.log(`Set allowlist mode to "${value}" (${ALLOWLIST_PATH})`);
       return;
     }
@@ -3447,17 +4617,8 @@ async function runCli(argv) {
   }
 
   if (cmd === "stop") {
-    try {
-      const res = await sendToDaemonRaw({ op: "stop" }, 7000);
-      const te = res?.turnEnded;
-      if (te?.pinkDotCleared === false && Array.isArray(te?.touchedApps) && te.touchedApps.length > 0) {
-        const targets = te.touchedApps.flatMap((t) => [t.appId, t.appName].filter(Boolean));
-        releaseViaAxMenu({ targets, all: false, waitMs: 2500 });
-      }
-      console.log("Stopped codex-cu-bridge daemon.");
-    } catch {
-      console.log("codex-cu-bridge daemon is not running.");
-    }
+    const stopRes = await runStopCli();
+    console.log(stopRes.message);
     return;
   }
 
