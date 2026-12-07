@@ -1214,63 +1214,144 @@ async function _cuaExtWaitFor(app, matcher, opts = {}) {
 
 function _cuaExtInstallFastCache() {
   const comp = globalThis.cua?.computer;
-  if (!comp || comp._cuFastWrapped || typeof comp.get_app_state !== "function") return;
-  comp._cuFastWrapped = true;
-  let actionSeq = 0;
-  let lastByApp = new Map();
-  const origGetAppState = comp.get_app_state.bind(comp);
-  comp.get_app_state = async (req, ...rest) => {
-    const appKey = typeof req?.app === "string" ? req.app.trim().toLowerCase() : "";
-    const cached = appKey ? lastByApp.get(appKey) : null;
-    if (
-      req?.disableDiff === true &&
-      cached &&
-      cached.seq === actionSeq &&
-      Date.now() - cached.at <= 350
-    ) {
-      return cached.value;
-    }
-    const seqAtCall = actionSeq;
-    let value;
+  if (!comp || (typeof comp !== "object" && typeof comp !== "function")) return;
+  const seen = (_cuaExtInstallFastCache._seen ??= new WeakSet());
+  if (seen.has(comp)) return;
+  seen.add(comp);
+
+  try {
+    // @oai/sky >= 0.8.1 (unified-computer-use 26.1201+) exposes `cua.computer` as a read-through
+    // Proxy({}, { get, getOwnPropertyDescriptor, has, ownKeys }) with no `set`/`defineProperty` traps.
+    // Bare assignment `comp.get_app_state = fn` delegates a partial `{ value: fn }` descriptor to `{}`,
+    // creating a non-writable, non-configurable own data property that breaks Proxy `[[Get]]` invariants.
+    const isProxy = globalThis.process?.getBuiltinModule?.("node:util")?.types?.isProxy;
+    if (typeof isProxy === "function" && isProxy(comp)) return;
+    if (comp._cuFastWrapped === true) return;
+    if (!Reflect.isExtensible(comp)) return;
+
+    const probeFn1 = comp.get_app_state;
+    const probeFn2 = comp.get_app_state;
+    if (typeof probeFn1 !== "function" || probeFn1 !== probeFn2) return;
+
+    const probeKey = Symbol("cuFastProbe");
+    const probeVal = Symbol("cuFastMarker");
+    const probeDefined = Reflect.defineProperty(comp, probeKey, {
+      value: probeVal,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const probeEchoed = probeDefined && comp[probeKey] === probeVal;
     try {
-      value = await origGetAppState(req, ...rest);
-    } catch (err) {
-      const msg = String(err?.message || err || "");
-      if (/timeoutReached|SCStreamErrorDomain|-3811/iu.test(msg)) {
-        await _cuaExtWait(600);
+      Reflect.deleteProperty(comp, probeKey);
+    } catch {}
+    if (!probeEchoed) return;
+
+    const applied = [];
+    const rollback = () => {
+      for (let i = applied.length - 1; i >= 0; i -= 1) {
+        const { key, desc } = applied[i];
+        try {
+          if (desc) {
+            Reflect.defineProperty(comp, key, desc);
+          } else {
+            Reflect.deleteProperty(comp, key);
+          }
+        } catch {}
+      }
+      applied.length = 0;
+    };
+    const wrapMethod = (key, makeWrapper) => {
+      const prev1 = comp[key];
+      const prev2 = comp[key];
+      if (typeof prev1 !== "function" || prev1 !== prev2) return false;
+      const desc = Object.getOwnPropertyDescriptor(comp, key);
+      if (desc && (!("value" in desc) || !desc.writable || !desc.configurable)) return false;
+      const wrapped = makeWrapper(prev1.bind(comp));
+      const defined = Reflect.defineProperty(comp, key, {
+        value: wrapped,
+        writable: true,
+        enumerable: desc ? desc.enumerable : true,
+        configurable: true,
+      });
+      if (!defined) return false;
+      applied.push({ key, desc: desc ?? null });
+      if (comp[key] !== wrapped) {
+        rollback();
+        return false;
+      }
+      return true;
+    };
+
+    let actionSeq = 0;
+    const lastByApp = new Map();
+    const okGetAppState = wrapMethod("get_app_state", (origGetAppState) => async (req, ...rest) => {
+      const appKey = typeof req?.app === "string" ? req.app.trim().toLowerCase() : "";
+      const cached = appKey ? lastByApp.get(appKey) : null;
+      if (
+        req?.disableDiff === true &&
+        cached &&
+        cached.seq === actionSeq &&
+        Date.now() - cached.at <= 350
+      ) {
+        return cached.value;
+      }
+      const seqAtCall = actionSeq;
+      let value;
+      try {
         value = await origGetAppState(req, ...rest);
-      } else {
-        throw err;
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (/timeoutReached|SCStreamErrorDomain|-3811/iu.test(msg)) {
+          await _cuaExtWait(600);
+          value = await origGetAppState(req, ...rest);
+        } else {
+          throw err;
+        }
+      }
+      if (seqAtCall === actionSeq && value && typeof value === "object") {
+        const entry = { value, at: Date.now(), seq: seqAtCall };
+        if (appKey) lastByApp.set(appKey, entry);
+        if (typeof value.app === "string" && value.app.trim()) {
+          lastByApp.set(value.app.trim().toLowerCase(), entry);
+        }
+      }
+      return value;
+    });
+    if (!okGetAppState) return;
+
+    for (const m of [
+      "click",
+      "press_key",
+      "type_text",
+      "paste",
+      "set_value",
+      "scroll",
+      "drag",
+      "perform_secondary_action",
+      "select_text",
+    ]) {
+      if (typeof comp[m] === "function") {
+        const okAction = wrapMethod(m, (orig) => (...args) => {
+          actionSeq += 1;
+          lastByApp.clear();
+          return orig(...args);
+        });
+        if (!okAction) {
+          rollback();
+          return;
+        }
       }
     }
-    if (seqAtCall === actionSeq && value && typeof value === "object") {
-      const entry = { value, at: Date.now(), seq: seqAtCall };
-      if (appKey) lastByApp.set(appKey, entry);
-      if (typeof value.app === "string" && value.app.trim()) {
-        lastByApp.set(value.app.trim().toLowerCase(), entry);
-      }
-    }
-    return value;
-  };
-  for (const m of [
-    "click",
-    "press_key",
-    "type_text",
-    "paste",
-    "set_value",
-    "scroll",
-    "drag",
-    "perform_secondary_action",
-    "select_text",
-  ]) {
-    if (typeof comp[m] === "function") {
-      const orig = comp[m].bind(comp);
-      comp[m] = (...args) => {
-        actionSeq += 1;
-        lastByApp.clear();
-        return orig(...args);
-      };
-    }
+
+    Reflect.defineProperty(comp, "_cuFastWrapped", {
+      value: true,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {
+    // Best-effort cache optimization only; never fail user code on proxied or hardened runtimes.
   }
 }
 

@@ -2277,3 +2277,163 @@ test("evaluateEndTurnCleanup reports verified pinkDotCleared state without false
   assert.equal(lingeringAfterIdle.pinkDotCleared, true);
   assert.equal(lingeringAfterIdle.method, "ax_menu_press");
 });
+
+test("CUA_EXT_BOOTSTRAP fast cache skips read-through Proxy targets without poisoning get_app_state", async () => {
+  // 1. Exact @oai/sky >= 0.8.1 Proxy({}, { get: () => fn.bind(r), getOwnPropertyDescriptor, has, ownKeys })
+  let skyStateCalls = 0;
+  let skyClickCalls = 0;
+  const backing = {
+    target: "mac",
+    async list_apps() {
+      return [{ bundleId: "com.apple.finder" }];
+    },
+    async get_app_state(req) {
+      skyStateCalls += 1;
+      return { app: req.app, text: `state-${skyStateCalls}` };
+    },
+    async click() {
+      skyClickCalls += 1;
+    },
+  };
+  const proxyTarget = {};
+  const skyProxy = new Proxy(proxyTarget, {
+    get(_target, prop) {
+      const value = Reflect.get(backing, prop);
+      return typeof value === "function" ? value.bind(backing) : value;
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return Object.getOwnPropertyDescriptor(backing, prop);
+    },
+    has: (_target, prop) => prop in backing,
+    ownKeys: () => Object.keys(backing),
+  });
+  const skyCtx = vm.createContext({
+    setTimeout,
+    cua: {
+      computer: skyProxy,
+      async getApp(app) {
+        return await skyProxy.get_app_state({ app, disableDiff: true });
+      },
+    },
+  });
+  // Repeated bootstrap runs (including after deleting cuaExt) must leave proxyTarget untouched.
+  vm.runInContext(CUA_EXT_BOOTSTRAP, skyCtx);
+  vm.runInContext(CUA_EXT_BOOTSTRAP, skyCtx);
+  vm.runInContext("delete globalThis.cuaExt", skyCtx);
+  vm.runInContext(CUA_EXT_BOOTSTRAP, skyCtx);
+  assert.deepEqual(Reflect.ownKeys(proxyTarget), []);
+  const res1 = await skyCtx.cua.getApp("com.apple.finder");
+  const res2 = await skyCtx.cua.getApp("com.apple.finder");
+  await skyCtx.cua.computer.click({ app: "com.apple.finder", element_index: 1 });
+  assert.equal(res1.text, "state-1");
+  assert.equal(res2.text, "state-2");
+  assert.equal(skyClickCalls, 1);
+
+  // 1b. With host process.getBuiltinModule("node:util").types.isProxy, zero proxy traps fire.
+  if (typeof process.getBuiltinModule === "function") {
+    let trapCount = 0;
+    const silentProxy = new Proxy(
+      {},
+      {
+        get() {
+          trapCount += 1;
+          return undefined;
+        },
+        defineProperty() {
+          trapCount += 1;
+          return false;
+        },
+        getOwnPropertyDescriptor() {
+          trapCount += 1;
+          return undefined;
+        },
+      },
+    );
+    const nodeCtx = vm.createContext({ setTimeout, process, cua: { computer: silentProxy } });
+    vm.runInContext(CUA_EXT_BOOTSTRAP, nodeCtx);
+    assert.equal(trapCount, 0);
+  }
+
+  // 2. Cached-function Proxy that also forwards unknown symbols to target (without process.getBuiltinModule)
+  const cachedTarget = {};
+  const cachedBacking = {
+    get_app_state: async (req) => ({ app: req.app, text: "cached-proxy-ok" }),
+    click: async () => {},
+  };
+  const cachedProxy = new Proxy(cachedTarget, {
+    get(target, prop) {
+      if (prop in cachedBacking) return cachedBacking[prop];
+      return Reflect.get(target, prop);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      return Object.getOwnPropertyDescriptor(cachedBacking, prop) ?? Object.getOwnPropertyDescriptor(target, prop);
+    },
+    has: (target, prop) => prop in cachedBacking || prop in target,
+    ownKeys: (target) => [...new Set([...Object.keys(cachedBacking), ...Object.keys(target)])],
+  });
+  const cachedCtx = vm.createContext({ setTimeout, cua: { computer: cachedProxy } });
+  vm.runInContext(CUA_EXT_BOOTSTRAP, cachedCtx);
+  vm.runInContext(CUA_EXT_BOOTSTRAP, cachedCtx);
+  const cachedDesc = Object.getOwnPropertyDescriptor(cachedTarget, "get_app_state");
+  if (cachedDesc) {
+    assert.equal(cachedDesc.configurable, true);
+    assert.equal(cachedDesc.writable, true);
+  }
+  assert.deepEqual(await cachedCtx.cua.computer.get_app_state({ app: "Finder", disableDiff: true }), {
+    app: "Finder",
+    text: "cached-proxy-ok",
+  });
+
+  // 3. Frozen cua.computer is skipped cleanly
+  const frozenComp = Object.freeze({
+    get_app_state: async (req) => ({ app: req.app, text: "frozen-ok" }),
+  });
+  const frozenCtx = vm.createContext({ setTimeout, cua: { computer: frozenComp } });
+  vm.runInContext(CUA_EXT_BOOTSTRAP, frozenCtx);
+  assert.deepEqual(await frozenCtx.cua.computer.get_app_state({ app: "Finder", disableDiff: true }), {
+    app: "Finder",
+    text: "frozen-ok",
+  });
+
+  // 4. Plain mutable cua.computer preserves 350ms disableDiff deduplication and action invalidation
+  let plainCalls = 0;
+  const plainComp = {
+    async get_app_state(req) {
+      plainCalls += 1;
+      return { app: req.app, text: `plain-${plainCalls}` };
+    },
+    async click() {},
+  };
+  const plainCtx = vm.createContext({ setTimeout, cua: { computer: plainComp } });
+  vm.runInContext(CUA_EXT_BOOTSTRAP, plainCtx);
+  const wrappedFn = plainComp.get_app_state;
+  vm.runInContext(CUA_EXT_BOOTSTRAP, plainCtx);
+  vm.runInContext("delete globalThis.cuaExt", plainCtx);
+  vm.runInContext(CUA_EXT_BOOTSTRAP, plainCtx);
+  assert.equal(plainComp.get_app_state, wrappedFn);
+  assert.equal((await plainComp.get_app_state({ app: "Finder", disableDiff: true })).text, "plain-1");
+  assert.equal((await plainComp.get_app_state({ app: "Finder", disableDiff: true })).text, "plain-1");
+  await plainComp.click();
+  assert.equal((await plainComp.get_app_state({ app: "Finder", disableDiff: true })).text, "plain-2");
+  assert.equal(plainCalls, 2);
+
+  // 5. Partial-wrap rollback when an action method is non-configurable/non-writable
+  let partialCalls = 0;
+  const origPartialGet = async (req) => {
+    partialCalls += 1;
+    return { app: req.app, text: `partial-${partialCalls}` };
+  };
+  const partialComp = { get_app_state: origPartialGet };
+  Object.defineProperty(partialComp, "click", {
+    value: async () => {},
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  const partialCtx = vm.createContext({ setTimeout, cua: { computer: partialComp } });
+  vm.runInContext(CUA_EXT_BOOTSTRAP, partialCtx);
+  assert.equal(partialComp.get_app_state, origPartialGet);
+  assert.equal(partialComp._cuFastWrapped, undefined);
+  assert.equal((await partialComp.get_app_state({ app: "Finder", disableDiff: true })).text, "partial-1");
+  assert.equal((await partialComp.get_app_state({ app: "Finder", disableDiff: true })).text, "partial-2");
+});
