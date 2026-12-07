@@ -12,7 +12,7 @@
   <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D18-16a34a?style=flat-square&logo=nodedotjs&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/npm%20%E4%BE%9D%E8%B5%96-0-0d9488?style=flat-square" />
   <img alt="Codex Tokens" src="https://img.shields.io/badge/Codex%20Token-0-7c3aed?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/%E5%8D%95%E5%85%83%E6%B5%8B%E8%AF%95-32%20passing-16a34a?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/%E5%8D%95%E5%85%83%E6%B5%8B%E8%AF%95-33%20passing-16a34a?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" />
 </p>
 
@@ -44,7 +44,7 @@ OpenAI Codex / ChatGPT 桌面端在 macOS 上内置了一套性能极佳的 Comp
 | **零 Codex Token 消耗** | 在临时 `codex app-server` thread 上直调 `cua_repl.js`，注入禁用 `model_provider` 与零 Token 熔断器（拦截任何意外 `turn/` 或 `item/` 活动）。 |
 | **单文件零 npm 依赖** | 核心仅一个 Node.js ESM 文件（[`src/bridge.mjs`](./src/bridge.mjs)）+ 轻量原生 Swift 辅助工具（[`native/sky-menu-inspector.swift`](./native/sky-menu-inspector.swift)，负责静默 `AXExtrasMenuBar` 粉点清理、Vision OCR 兜底与 Touch ID 认证）。 |
 | **高隔离热 Daemon + 同步 MCP** | 常驻 Unix-socket Daemon（CLI 热调用 **~200–350 ms**）以隔离空 `CODEX_HOME`、清洗环境变量、每轮 UUID `turnId` 与结构化 `x-codex-turn-metadata` 启动 `cua_repl`（完整兼容 `codex-cli 0.173+` MCP MRTR 10 轮上限及 ChatGPT.app 内置 `0.171`）；MCP `js` 同步阻塞等待最高 `120 s`，彻底消除 10s Shell 切后台截断。 |
-| **内置 `cuaExt` 与输出防护** | 预置 `cuaExt`（`queryAX`、`findIndex`、`waitFor`、`wait`、`typeSafe`），截图默认落盘、`>32 KB` / `>800` 行文本自动溢出保存，并随仓附带 [`SKILL.md`](./skills/codex-cu-bridge/SKILL.md) 实战避坑指南。 |
+| **内置 `cuaExt` 与输出防护** | 预置 `cuaExt`（`queryAX`、`findIndex`、`waitFor`、`wait`、`typeSafe`），Proxy 安全引导（兼容 `unified-computer-use 26.1201+` / `@oai/sky >= 0.8.1` 的只读透传 `Proxy` 及旧版可变 `cua.computer`），截图默认落盘、`>32 KB` / `>800` 行文本自动溢出保存，并随仓附带 [`SKILL.md`](./skills/codex-cu-bridge/SKILL.md) 实战避坑指南。 |
 | **Touch ID 加固本地白名单与实时撤销** | 拦截 `mcpServer/elicitation/request` 获取精确 `bundleId`，热加载 `~/.config/codex-cu-bridge/allowlist.json`，支持 **`allow auth on` 开启 Touch ID / 密码保护**；策略变更时自动向运行中的 Daemon 同步撤销会话授权缓存（含策略漂移降级、在途/超时 RPC 隔离及 `stop` 有界等待核验），全链路 fail-closed，未授权安全取消并提示 `[APPROVAL_REQUIRED]`。 |
 | **可核验静默粉点回收** | `end` 先 `drain` 在途调用，再通过 `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` 静默 `AXPress`（零鼠标移动、自动等待菜单异步同步并核验 `Software Cursor` 归零），支持 `install.sh --hooks` 注册 `Stop` Hook，无辅助功能权限时自动回退至 [`cua-driver`](https://github.com/trycua/cua)。 |
 
@@ -171,7 +171,7 @@ JS
 | **`await cuaExt.wait(ms)`** | 简短异步等待（默认 `350 ms`），用于 AppKit 文档切换与 `NSSavePanel` 过渡。 |
 | **`await cuaExt.typeSafe(app, text)`** | ASCII 走 `typeText()`，中文/Emoji 等非 ASCII 走 `paste()`，`\n`/`\t` 走 `pressKey()`（规避 `openai/codex#27494` 吞字）。 |
 
-单条或累计超过 `32 KB` / `800` 行的文本输出会自动落盘至 `~/Library/Caches/codex-cu-bridge/outputs/`（权限 `0600`）并返回头尾预览（传入 `--full-output` 或 `full_output: true` 可关闭）。针对 macOS 简体中文环境下的 AppKit、`NSSavePanel` 与 Preview 避坑细节，请直接参考 [`skills/codex-cu-bridge/SKILL.md`](./skills/codex-cu-bridge/SKILL.md)。
+单条或累计超过 `32 KB` / `800` 行的文本输出会自动落盘至 `~/Library/Caches/codex-cu-bridge/outputs/`（权限 `0600`）并返回头尾预览（传入 `--full-output` 或 `full_output: true` 可关闭）。`CUA_EXT_BOOTSTRAP` 会自动识别 `unified-computer-use 26.1201+`（`@oai/sky >= 0.8.1`）的只读透传 `Proxy` 与不可扩展 `cua.computer`（优先 `node:util` `types.isProxy`，Node 18+ / 沙箱环境自动回退纯 JS 探测）并安全跳过 `get_app_state` 本地缓存包装，避免触发 Proxy `[[Get]]` 不变量报错；在旧版普通可变 `cua.computer` 上则完整保留 350 ms `disableDiff` 去重、动作失效与完整描述符回滚保护。针对 macOS 简体中文环境下的 AppKit、`NSSavePanel` 与 Preview 避坑细节，请直接参考 [`skills/codex-cu-bridge/SKILL.md`](./skills/codex-cu-bridge/SKILL.md)。
 
 ### 2. 本地 App 白名单管控
 
@@ -191,7 +191,9 @@ codex-cu-bridge allow auth on                            # 开启 Touch ID / 系
 未在白名单中或命中黑名单的应用会被安全**取消**（不会永久拒绝），并返回精确的应用名与 `bundleId` 提示 `[APPROVAL_REQUIRED]`，便于 Agent 先向用户确认。
 
 > [!NOTE]
-> **`codex-cli 0.173+` 会话授权与实时撤销保障**：为满足 `codex-cli 0.173.0`（MCP `2026-07-28` MRTR 10 轮 `input_required` 上限），Bridge 发送结构化 `_meta["x-codex-turn-metadata"]` 对象让 `node_repl` 在当前会话内复用已批准应用的授权，避免多步操作反复弹窗失败。任何 `allow add / remove / deny / undeny / mode` 变更都会立即向运行中的 Daemon 发起同步撤销（清理隔离及 ambient `CODEX_HOME` 下的 `computer-use/sessions/<threadId>.toml`）并等待在途调用落定；调用中途发生策略漂移会自动降级为单次授权并失效缓存；删除失败、等待超时或 `stop` 停机清理未核验时均以非零状态 fail-closed 报错并提示剩余授权文件路径。
+> **`codex-cli 0.173+` 会话授权与实时撤销保障**：为满足 `codex-cli 0.173+`（实测至 `0.174.0`，MCP `2026-07-28` MRTR 10 轮 `input_required` 上限），Bridge 发送结构化 `_meta["x-codex-turn-metadata"]` 对象让 `node_repl` 在当前会话内复用已批准应用的授权，避免多步操作反复弹窗失败。任何 `allow add / remove / deny / undeny / mode` 变更都会立即向运行中的 Daemon 发起同步撤销（清理隔离及 ambient `CODEX_HOME` 下的 `computer-use/sessions/<threadId>.toml`）并等待在途调用落定；调用中途发生策略漂移会自动降级为单次授权并失效缓存；删除失败、等待超时或 `stop` 停机清理未核验时均以非零状态 fail-closed 报错并提示剩余授权文件路径。
+>
+> **共用 Bundle ID（如 `com.github.Electron`）的应用**：若多款 Electron 应用共用同一 `bundleId`，`cua.getApp("com.github.Electron")` 会返回 `Ambiguous app identifier`，请改传完整 `.app` 路径（如 `cua.getApp("/Applications/wechatwebdevtools.app")`）或应用名。白名单支持按显示名匹配，但需以 `[APPROVAL_REQUIRED]` 实际回显的 `appName` 为准（可能与 `listApps()` 本地化名称不同）；另在 `"persist": "session"` 模式下，上游 `node_repl` 会按 `bundleId` 缓存同会话授权，任务结束后执行 `codex-cu-bridge stop` 即可清理。
 
 ### 3. 会话生命周期、诊断与 CLI 全命令速查
 
@@ -244,7 +246,7 @@ OpenAI 的 `SkyComputerUseService` 会校验 `SkyComputerUseClient turn-ended` �
 
 ```bash
 npm run check                  # 语法检查（src/bridge.mjs + eval/mini6.mjs）
-npm test                       # 32 项单元与集成测试（白名单与撤销、0.173 MRTR 元数据、TOML 解析、停机核验、touchedApps、粉点清理、落盘、cuaExt、doctor、Hook）
+npm test                       # 33 项单元与集成测试（白名单与撤销、0.173+ MRTR 元数据、Proxy 安全 cuaExt 引导、TOML 解析、停机核验、touchedApps、粉点清理、落盘、doctor、Hook）
 npm run eval                   # 运行自动化端到端回归（自动建沙盒、校验并清理）
 node eval/mini6.mjs prompts    # 导出盲测提示词，用于横向评测不同大模型驱动效果
 ```
@@ -293,7 +295,7 @@ codex-cu-bridge/
 ├── native/sky-menu-inspector.swift   # 原生 Swift 辅助工具：静默 AXExtrasMenuBar 清理、Vision OCR 与 Touch ID
 ├── skills/codex-cu-bridge/SKILL.md   # Agent Skill 及 macOS / 简体中文 AppKit 实战避坑指南
 ├── eval/                             # macOS-CU-Mini6 评测脚本、确定性校验器与实测文档
-├── test/                             # 零依赖 node:test 测试套件（32 项单元与集成测试）
+├── test/                             # 零依赖 node:test 测试套件（33 项单元与集成测试）
 └── install.sh                        # 安装脚本（~/.local/bin/codex-cu-bridge、--skills 与 --hooks）
 ```
 

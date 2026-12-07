@@ -12,7 +12,7 @@ Drive macOS desktop apps from **Antigravity**, **T3 Code**, **Claude Code**, **C
   <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D18-16a34a?style=flat-square&logo=nodedotjs&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/npm%20deps-0-0d9488?style=flat-square" />
   <img alt="Codex Tokens" src="https://img.shields.io/badge/codex%20tokens-0-7c3aed?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-32%20passing-16a34a?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-33%20passing-16a34a?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" />
 </p>
 
@@ -44,7 +44,7 @@ OpenAI's Codex / ChatGPT macOS desktop app ships an exceptionally fast Computer 
 | **Zero Codex LLM Tokens** | Invokes `cua_repl.js` directly on an ephemeral `codex app-server` thread with a disabled dummy provider and a protocol tripwire that aborts any unexpected `turn/` or `item/` activity. |
 | **Zero npm Dependencies** | Single ESM core ([`src/bridge.mjs`](./src/bridge.mjs)) plus a lightweight native Swift helper ([`native/sky-menu-inspector.swift`](./native/sky-menu-inspector.swift)) for silent `AXExtrasMenuBar` cleanup, Vision OCR fallback, and Touch ID auth. |
 | **Fast Isolated Daemon & Sync MCP** | Persistent Unix-socket daemon (`~200–350 ms` warm CLI calls) runs `cua_repl` inside an isolated empty `CODEX_HOME` with a sanitized env, per-turn UUID `turnId`s, and structured `x-codex-turn-metadata` (full compatibility with `codex-cli 0.173+` MCP MRTR 10-round cap and ChatGPT.app's bundled `0.171`), while MCP `js` blocks synchronously up to `120 s` to eliminate 10s shell async cutoffs. |
-| **Built-in `cuaExt` & Output Guardrails** | Ships `cuaExt` (`queryAX`, `findIndex`, `waitFor`, `wait`, `typeSafe`), saves screenshots to disk by default, spills `>32 KB` / `>800`-line text outputs cleanly, and includes the [`SKILL.md`](./skills/codex-cu-bridge/SKILL.md) macOS automation playbook. |
+| **Built-in `cuaExt` & Output Guardrails** | Ships `cuaExt` (`queryAX`, `findIndex`, `waitFor`, `wait`, `typeSafe`) with Proxy-safe bootstrapping (compatible with `unified-computer-use 26.1201+` / `@oai/sky >= 0.8.1` read-through `Proxy` targets and older mutable `cua.computer` objects), saves screenshots to disk by default, spills `>32 KB` / `>800`-line text outputs cleanly, and includes the [`SKILL.md`](./skills/codex-cu-bridge/SKILL.md) macOS automation playbook. |
 | **Touch ID–Hardened App Allowlist & Live Revocation** | Intercepts `mcpServer/elicitation/request` by exact `bundleId` or display name, hot-reloads `~/.config/codex-cu-bridge/allowlist.json`, supports **Touch ID / password owner auth** (`allow auth on`), coordinates fail-closed session-grant revocation with the running daemon on policy edits (with mid-call drift downgrade, timed-out child retirement, and verified `stop` cleanup), and cancels unlisted apps with `[APPROVAL_REQUIRED]`. |
 | **Verified Silent Pink-Dot Cleanup** | Drains in-flight JS calls, silently presses `AXExtrasMenuBar -> Computer Use -> Stop Using <App>` (zero mouse movement, async menu-sync wait, verified `Software Cursor` teardown), supports host `Stop` hooks (`install.sh --hooks`), and falls back to [`cua-driver`](https://github.com/trycua/cua) when Accessibility is unavailable. |
 
@@ -171,7 +171,7 @@ JS
 | **`await cuaExt.wait(ms)`** | Brief async delay (`350 ms` default) for AppKit document transitions and `NSSavePanel` settles. |
 | **`await cuaExt.typeSafe(app, text)`** | Routes printable ASCII via `typeText()`, non-ASCII/CJK/Emoji via `paste()`, and `\n`/`\t` via `pressKey()` (avoiding `openai/codex#27494`). |
 
-Text items or cumulative replies exceeding `32 KB` / `800` lines spill to `~/Library/Caches/codex-cu-bridge/outputs/` (mode `0600`) with a compact head/tail preview (disable via `--full-output` or `full_output: true`). For macOS `zh-Hans` / AppKit / `NSSavePanel` / Preview recipes, see [`skills/codex-cu-bridge/SKILL.md`](./skills/codex-cu-bridge/SKILL.md).
+Text items or cumulative replies exceeding `32 KB` / `800` lines spill to `~/Library/Caches/codex-cu-bridge/outputs/` (mode `0600`) with a compact head/tail preview (disable via `--full-output` or `full_output: true`). `CUA_EXT_BOOTSTRAP` detects read-through `Proxy` and non-extensible `cua.computer` targets introduced by `unified-computer-use 26.1201+` / `@oai/sky >= 0.8.1` (via `node:util` `types.isProxy` with pure-JS fallback for Node 18+ and sandboxed VMs) and safely skips `get_app_state` monkey-patching to avoid Proxy `[[Get]]` invariant errors, while preserving 350 ms `disableDiff` deduplication, action invalidation, and full-descriptor rollback protection on older mutable runtimes. For macOS `zh-Hans` / AppKit / `NSSavePanel` / Preview recipes, see [`skills/codex-cu-bridge/SKILL.md`](./skills/codex-cu-bridge/SKILL.md).
 
 ### 2. Local App Allowlist
 
@@ -191,7 +191,9 @@ codex-cu-bridge allow auth on                            # require Touch ID / ma
 Unlisted or denied apps are safely **cancelled** (never permanently blocked) and return `[APPROVAL_REQUIRED]` with the exact display name and `bundleId` so the agent can ask the user first.
 
 > [!NOTE]
-> **`codex-cli 0.173+` session grants & fail-closed revocation**: To satisfy `codex-cli 0.173.0`'s MCP `2026-07-28` 10-round `input_required` (MRTR) limit, the bridge emits structured `_meta["x-codex-turn-metadata"]` objects so `node_repl` persists per-session approvals instead of re-prompting on every UI action. Every `allow add / remove / deny / undeny / mode` mutation immediately coordinates session-grant revocation (`computer-use/sessions/<threadId>.toml` across isolated and resolved ambient `CODEX_HOME`s) with the running daemon and waits for in-flight calls to settle; mid-call policy drift forces single-use grants and invalidates cached files; unlink errors, wait timeouts, or unverified `stop` cleanup fail closed with a non-zero exit code and surface any remaining approval file paths.
+> **`codex-cli 0.173+` session grants & fail-closed revocation**: To satisfy `codex-cli 0.173+` (tested through `0.174.0`, MCP `2026-07-28` 10-round `input_required` MRTR limit), the bridge emits structured `_meta["x-codex-turn-metadata"]` objects so `node_repl` persists per-session approvals instead of re-prompting on every UI action. Every `allow add / remove / deny / undeny / mode` mutation immediately coordinates session-grant revocation (`computer-use/sessions/<threadId>.toml` across isolated and resolved ambient `CODEX_HOME`s) with the running daemon and waits for in-flight calls to settle; mid-call policy drift forces single-use grants and invalidates cached files; unlink errors, wait timeouts, or unverified `stop` cleanup fail closed with a non-zero exit code and surface any remaining approval file paths.
+>
+> **Apps sharing a generic bundle ID (e.g. `com.github.Electron`)**: When multiple Electron apps share the same `bundleId`, `cua.getApp("com.github.Electron")` returns `Ambiguous app identifier` — pass the full `.app` bundle path (e.g. `cua.getApp("/Applications/wechatwebdevtools.app")`) or app name instead. Allowlist rules also match by display name, using the exact `appName` emitted in `[APPROVAL_REQUIRED]` (which may differ from localized `listApps()` labels). Under `"persist": "session"`, upstream `node_repl` caches session grants by `bundleId` until `codex-cu-bridge stop` clears the session file.
 
 ### 3. Session Lifecycle, Diagnostics & CLI Reference
 
@@ -244,7 +246,7 @@ OpenAI's `SkyComputerUseService` enforces process-ancestry code-signature author
 
 ```bash
 npm run check                  # Syntax check (src/bridge.mjs + eval/mini6.mjs)
-npm test                       # 32 unit & integration tests (allowlist & revocation, 0.173 MRTR metadata, TOML parsing, stop cleanup, touchedApps, spill, cuaExt, doctor, hooks)
+npm test                       # 33 unit & integration tests (allowlist & revocation, 0.173+ MRTR metadata, Proxy-safe cuaExt bootstrap, TOML parsing, stop cleanup, touchedApps, spill, doctor, hooks)
 npm run eval                   # Run automated macOS-CU-Mini6 regression suite (auto-cleans sandbox)
 node eval/mini6.mjs prompts    # Export prompts for blind LLM agent evaluation
 ```
@@ -293,7 +295,7 @@ codex-cu-bridge/
 ├── native/sky-menu-inspector.swift   # Native Swift helper: silent AXExtrasMenuBar cleanup, Vision OCR & Touch ID auth
 ├── skills/codex-cu-bridge/SKILL.md   # Agent Skill & macOS AppKit / zh-Hans reliability playbook
 ├── eval/                             # macOS-CU-Mini6 benchmark runner, graders & telemetry reports
-├── test/                             # Zero-dependency node:test suite (32 unit & integration tests)
+├── test/                             # Zero-dependency node:test suite (33 unit & integration tests)
 └── install.sh                        # Installer for ~/.local/bin/codex-cu-bridge, --skills & --hooks
 ```
 
